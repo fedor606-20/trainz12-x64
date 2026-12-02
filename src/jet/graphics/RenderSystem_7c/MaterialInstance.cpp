@@ -3,8 +3,8 @@
 // (0x1000c030), Equals (0x10033010 and its NullMaterial twin 0x10037910), InitInstance (0x100331b0 and its
 // NullMaterial twin 0x10037a20), Rename (0x100328f0), VerifyDecoratedName (0x10032df0) and the NullMaterial
 // SetTexture pair (0x100379c0 / 0x100379f0). Behaviour follows the TS12 assembly (addresses per function).
-// The uniqueMatId counter and the DecoratedTypeToken name stay the original's shared statics (read through
-// their forwarded exports), like the other module statics until U9.
+// The uniqueMatId counter and the DecoratedTypeToken name are the exported U7 statics owned by
+// MaterialStatics.cpp.
 #include <jet/KernelStandard.h>
 #include <jet/PString.h>
 #include <jet/RenderTypes.h>
@@ -23,7 +23,10 @@ void __cdecl RsMatSetName(void* p, const PString* decorated, const PString* plai
 
 }  // namespace Jet
 
-// MaterialStatics.cpp: increments the counter in the original DLL and follows it in our data export
+// the exported U7 statics (MaterialStatics.cpp)
+extern unsigned char RsMatDecoratedTypeToken[4];
+
+// MaterialStatics.cpp: takes the next id from the module-owned counter
 extern "C" unsigned long RsMatNextUniqueId();
 
 namespace Jet {
@@ -84,11 +87,11 @@ void Assign(PString& dst, const PString& src)
     ::new (&dst) PString(src);
 }
 
-// The decorated-name marker is local now (the retail static was a pointer only).
+// The decorated-name marker is the exported U7 static; MaterialStatics.cpp builds its node at load, before
+// any reader can see the name-building code.
 const PString& DecoratedTypeToken()
 {
-    static const PString fallback("m.");
-    return fallback;
+    return *reinterpret_cast<const PString*>(RsMatDecoratedTypeToken);
 }
 
 // the manager's vtable slots used here: 4 Add, 5 Remove, 6 Find (the virtuals are __cdecl with `this` first)

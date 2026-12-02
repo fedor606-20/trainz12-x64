@@ -1,7 +1,11 @@
-// U7's shared module statics and vftables. Until U9 the original DLL remains the owner of the objects: the
-// mirrors below are filled from it at load and uniqueMatId is still advanced there first. They only exist so
-// that the data exports belong to this module (the game keeps importing the same names and sees the same bytes).
-// A few vtable slots are replaced by our exported functions; everything else keeps the original's slot value.
+// U7's shared module statics and vftables. The seven data statics (DecoratedTypeToken, STRING_NOT_FOUND,
+// PluginGroupName, PluginGroupUID, the two results tables and uniqueMatId) are owned by this module: they are
+// built at load from the reconstructed values. In retail those objects are zero-filled .data BSS filled by the
+// module's own CRT initialisers: three PString nodes over the shared cache ("m.", "StringNotFound",
+// "Materials"), the plugin group GUID parsed from its string literal, one result text ("RES_UNKNOWN", shared
+// by Material and MaterialManager at 0x10070fac) and a zero unique-material counter.
+// The vftables below are still filled from the original when it is present. A few vtable slots are replaced by
+// our exported functions; everything else keeps the original's slot value.
 //
 // Two details that matter to code compiled in trainz.exe / the other DLLs:
 //   * an MSVC vftable has the RTTI complete-object locator one pointer BEFORE its first virtual slot;
@@ -15,6 +19,7 @@
 #include <cstddef>
 #include <cstring>
 
+#include <jet/PString.h>
 #include <jet/UId.h>
 
 // this initializer must run before any other unit in this DLL can publish one of these pointers
@@ -26,8 +31,8 @@ bool __cdecl RsU7NullEquals(const void*, const void*);
 extern "C" bool RsFillLocalVtable(unsigned char*, void**, const char*);
 
 // exported data symbols (aliased to the original mangled names in implemented.txt); declared before the
-// initialiser below so its member bodies can see them. Their 4-byte storage mirrors the original statics,
-// which are all pointers (PString*, UId, ResultTable*) or a 32-bit counter.
+// initialiser below so its member bodies can see them. Their 4-byte storage holds the module-owned values:
+// PString node pointers, the UId, the two ResultTable pointers and the 32-bit counter.
 
 alignas(4) unsigned char RsMatDecoratedTypeToken[4];
 alignas(4) unsigned char RsMatStringNotFound[4];
@@ -130,24 +135,37 @@ void* SlotAddress(Fn fn)
     return u.code;
 }
 
+// A PString is one interned node pointer; the exported static keeps the node reference for the module's
+// lifetime, as the retail static does until its destructor runs at unload. The cache interns by text, so the
+// node is the same one the original's initialiser made when both modules are loaded together.
+void SetPStringNode(void* destination, const char* text)
+{
+    Jet::PString made(text);
+    std::memcpy(destination, &made.node, sizeof made.node);
+    made.node = nullptr;
+}
+
+// the results tables of Material and MaterialManager both point at the one "RES_UNKNOWN" literal in retail
+// (0x10070fac); nothing indexes past the text, so the reconstructed table is that same one word
+struct ResultTableText {
+    char text[12];
+};
+const ResultTableText kMaterialResults = {"RES_UNKNOWN"};
+
 // one initialiser builds every exported data object; it runs at module load, before any exported function can
 // hand one of the pointers to the game
 struct MirrorStatics {
     MirrorStatics()
     {
-        CopyStatic(RsMatDecoratedTypeToken, "?DecoratedTypeToken@Material@Jet@@2VPString@2@A", 4);
-        CopyStatic(RsMatStringNotFound, "?STRING_NOT_FOUND@Material@Jet@@2VPString@2@A", 4);
-        CopyStatic(RsMatPluginGroupName, "?PluginGroupName@MaterialPlugin@Jet@@2VPString@2@A", 4);
-        CopyStatic(RsMatPluginGroupUid, "?PluginGroupUID@MaterialPlugin@Jet@@2VUId@2@A", 16);
-        if (!OrigSym("?PluginGroupUID@MaterialPlugin@Jet@@2VUId@2@A")) {
-            // Render3DCore registers its material plugins with this group UID; a zero mirror puts
-            // them in another group and every material lookup fails.
-            *reinterpret_cast<Jet::UId*>(RsMatPluginGroupUid) =
-                Jet::UId("C58F5BDE-D667-43f9-8ACE-86BF5B3EEA08");
-        }
-        CopyStatic(RsMaterialResults, "?results@Material@Jet@@2QBUResultTable@2@B", 4);
-        CopyStatic(RsMaterialManagerResults, "?results@MaterialManager@Jet@@2QBUResultTable@2@B", 4);
-        CopyStatic(RsMatUniqueMatId, "?uniqueMatId@Material@Jet@@0KA", 4);
+        SetPStringNode(RsMatDecoratedTypeToken, "m.");
+        SetPStringNode(RsMatStringNotFound, "StringNotFound");
+        SetPStringNode(RsMatPluginGroupName, "Materials");
+        // Render3DCore registers its material plugins with this group UID; a zero value puts them in another
+        // group and every material lookup fails.
+        *reinterpret_cast<Jet::UId*>(RsMatPluginGroupUid) = Jet::UId("C58F5BDE-D667-43f9-8ACE-86BF5B3EEA08");
+        *reinterpret_cast<const void**>(RsMaterialResults) = &kMaterialResults;
+        *reinterpret_cast<const void**>(RsMaterialManagerResults) = &kMaterialResults;
+        // RsMatUniqueMatId stays zero: the retail counter is zero-filled BSS and InitInstance counts from 0
 
         CopyVftable(RsMatVftableMaterial, &RsMatVftableMaterialMeta, "??_7Material@Jet@@6B01@@",
                     sizeof RsMatVftableMaterial / sizeof RsMatVftableMaterial[0]);
@@ -190,15 +208,10 @@ struct MirrorStatics {
 }  // namespace
 
 // the original's Material::InitInstance (0x100331b0) reads uniqueMatId and then increments it; NullMaterial's
-// twin at 0x10037a20 does the same. Our replacement instance code therefore advances the SAME counter in the
-// original module and keeps the exported 4-byte mirror in step.
+// twin at 0x10037a20 does the same. The counter is module-owned now: the next id comes out of the exported
+// static and the increment is the same read-then-add the original does.
 extern "C" unsigned long RsMatNextUniqueId()
 {
-    auto* const counter = static_cast<unsigned long*>(OrigSym("?uniqueMatId@Material@Jet@@0KA"));
-    static unsigned long localCounter = 1;
-    volatile LONG* const source = counter
-        ? reinterpret_cast<volatile LONG*>(counter) : reinterpret_cast<volatile LONG*>(&localCounter);
-    const unsigned long id = static_cast<unsigned long>(InterlockedExchangeAdd(source, 1));
-    InterlockedExchange(reinterpret_cast<volatile LONG*>(RsMatUniqueMatId), static_cast<LONG>(id + 1));
-    return id;
+    return static_cast<unsigned long>(
+        InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(RsMatUniqueMatId), 1));
 }

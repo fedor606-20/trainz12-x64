@@ -936,9 +936,10 @@ static void DumpMaterial(std::string& out, const void* material)
 }
 
 // a MaterialResource's identity fields: its own vtable (each side writes its own), the spec pointer and the
-// MaterialConfig subobject's vtable (both sides write the original's shared one)
+// MaterialConfig subobject's vtable (each side writes its own module's table: the port installs the local
+// mirror through RsMaterialConfigSetVtable, the original its own retail one)
 static void* resVtable[2];
-static void* cfgVtable;
+static void* cfgVtable[2];
 
 static void DumpResource(std::string& out, const void* res, int s, const char* tag)
 {
@@ -947,7 +948,7 @@ static void DumpResource(std::string& out, const void* res, int s, const char* t
     std::snprintf(buf, sizeof buf, "  %s vf=%s spec=%s cfgv=%s\n", tag,
                   *reinterpret_cast<void* const*>(m) == resVtable[s] ? "self" : "OTHER",
                   *reinterpret_cast<void* const*>(m + 0x5c) ? "set" : "null",
-                  *reinterpret_cast<void* const*>(m + 0x60) == cfgVtable ? "mc" : "OTHER");
+                  *reinterpret_cast<void* const*>(m + 0x60) == cfgVtable[s] ? "mc" : "OTHER");
     out += buf;
 }
 
@@ -1817,8 +1818,8 @@ int main(int argc, char** argv)
     for (int s = 0; s < 2; ++s) {
         LoadApi(s);
         resVtable[s] = Proc(mod[s], "??_7MaterialResource@Jet@@6B@");
+        cfgVtable[s] = Proc(mod[s], "??_7MaterialConfig@Jet@@6B@");
     }
-    cfgVtable = Proc(mod[1], "??_7MaterialConfig@Jet@@6B@");
     GetTempPathA(sizeof tempDir, tempDir);
     // KernelResource's Resource reads the resource system's time: a zeroed stand-in (as in diff_rs_u3)
     static unsigned char fakeSystem[0x400];
