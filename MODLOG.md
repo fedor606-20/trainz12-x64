@@ -3845,3 +3845,81 @@ Cutover status unchanged. The `ParticleStructure` trio (`EnumerateAttachmentPoin
 stays forwarded: the enumeration is a `__RTDynamicCast` against the original's RTTI descriptors
 (0x100c12e0/0x100c127c) and `SetCurrentReferencePoint` needs the scene unit's pose maths (0x10053a30). Both
 problems are cross-module; see `notes/agents/cutover.md`.
+
+### Render3DCore U7 cutover: the four BatchCalculateDiffuse bodies are local (2026-12-03)
+
+The four remaining U7 forwarders (`AmbientLight` 0x10008250, `OmniLight` 0x100426c0, `ParallelLight` 0x1004d9e0,
+`SpotLight` 0x10070800 `BatchCalculateDiffuse`) are now transcriptions of the retail assembly in `Light.cpp` and
+`PointLights.cpp`. `CubeMapLight`'s override was already the shared empty body. No export calls
+`Render3DCore_7c_orig.dll` any more (`check_thunks.py`: 2500 checked, 0 not ours; `check_exports.py` 2500/2500).
+
+What the bodies do (from `u7_lights_asm.txt` / `u7_lights_decomp.c`):
+
+- All four convert colour(s) with RenderSystem's static `Display::ConvertColor` and add them into the colour
+  item with a saturating per-byte sum that keeps the destination alpha. Positions and normals advance by the
+  item strides (`VertexItemPtr` is `{stride, data}`); the display parameter is unused everywhere.
+- The `lightingBegin` byte (+0x17c) gates one cache pass and is then cleared: `OmniLight` stores the light
+  position at +0x180 (transformed by the first matrix with a 1/w divide, then by the inverse of the second),
+  `ParallelLight` stores the light direction at +0x180 (a 3x3 product through the module's unnamed helper
+  0x10008c10, `out = a * b`, applied row-vector style), and `SpotLight` stores both (direction at +0x180,
+  position at +0x1a8). `Matrix4::Invert` is the KernelStandard export, called on a raw `memcpy` of the second
+  matrix so a signalling NaN is not quieted on the way in.
+- The lighting sums: `OmniLight` is the distance fade `(1 - dist/range) * dot` inside `0 < dist < range`;
+  `ParallelLight` adds the converted ambient to every vertex and the diffuse times the dot when the normal
+  faces the cache direction; `SpotLight` adds `(diffuse * dot + ambient)` scaled by the cone test
+  (`cos(cutoff*0.017453292) <= angle`), the attenuation `inv * (1 / field +0x3c)` and `msvcr80._CIpow(angle,
+  spotExponent)`, with an extra `dist < range * 0.1` fade and the alpha `ambient.a + diffuse.a` quirk.
+- The distance uses the LUT-seeded reciprocal square root: the seed formula and the two Newton steps are the
+  original's inline x87 sequence (kept in extended precision, rounded to float once), and the result times the
+  squared length gives the distance. `SpotLight`'s `_CIpow` goes through `RenderSystem_7c/LegacyPower.h`'s
+  msvcr80 resolver exactly like the original's import.
+- Operand order is kept site by site because SSE NaN payloads come from the first operand: the material
+  multiplies are `mat * light` in `OmniLight`/`ParallelLight`/`SpotLight` but `light * mat` in `AmbientLight`,
+  and the direction cache multiplies `x * out[0]` in `ParallelLight` but `out[0] * x` in `SpotLight`. The
+  decompiler's `(int)` casts on the cache writes were an artifact: the assembly stores plain floats at
+  +0x180..0x188 / +0x1a8..0x1b0 (the fields are `mutable` in `Render3DCoreLights.h` now).
+
+Verification: `diff_r3d_u7` grew a BatchCalculateDiffuse scenario (five classes x {count 0..8, random strides
+12/16/24/4/8, random 4x4 world/view, material or none, three calls covering both the lighting-begin pass and
+the skip, awkward NaN/inf rounds) and reports **80,000 checks, 0 mismatches** over 500 rounds. A mutation
+(`dx` from `cache[1]` instead of `cache[0]` in `OmniLight`) is killed with 10 mismatches in 50 rounds, so the
+fixture sees the new code. The full `tools/r3d_run_tests.ps1` re-run is green.
+
+Remaining U7: none in the export layer. `diff_r3d_u7` passes the display parameter as null (the bodies do not
+read it); a driving-session check of the lit paths is still part of the module's in-game cutover.
+
+### diff_r3d_u6 / diff_r3d_templates: the vtable-length scan is module-relative again (2026-12-03)
+
+The full `r3d_run_tests.ps1` re-run reported `chunk vtable length: ours 73 (0x49) orig 75 (0x4b)` in
+`diff_r3d_templates` and `PackedVertexPNTTAGeometryChunk vtable length` in `diff_r3d_u6` (2 and 8 mismatches).
+The count came from `IsExecutable` (a `VirtualQuery` page-protect test) walking past the vtable into
+neighbouring data: the same heuristic was already replaced in `diff_r3d_u10` by a scan of the owning module's
+`.text` range. A stashed pre-U7 build fails the same two checks, so this was not a regression of the
+BatchCalculateDiffuse work; it is layout/ASLR-dependent test behaviour. Both tests now use the module-relative
+scan (`IsVtableCode`), which counts 73 entries on both sides, matching the tests' hardcoded chunk layout.
+`diff_r3d_u6` 256,980 checks and `diff_r3d_templates` 5,680 checks are 0 mismatches again.
+
+## RenderSystem U7: the seven shared data statics migrated (2026-12-03)
+
+`MaterialStatics.cpp` owns the seven U7 data exports instead of mirroring the retail objects at load.
+Retail leaves them zero-filled BSS and fills them with its own CRT initialisers; the port builds the same
+values at module load: the PString nodes "m." (`DecoratedTypeToken`), "StringNotFound" (`STRING_NOT_FOUND`)
+and "Materials" (`PluginGroupName`) over the shared cache (interned, so the nodes are the same objects the
+original's initialiser makes when both modules are loaded together), the plugin group UID
+`C58F5BDE-D667-43f9-8ACE-86BF5B3EEA08`, the two `results` pointers bound to the one "RES_UNKNOWN" result text
+both tables share in retail (0x10070fac), and `uniqueMatId` as the module's own zero counter.
+`RsMatNextUniqueId` advances only that counter now (the read-then-add the original's InitInstance does), and
+`MaterialInstance.cpp` reads the exported static for the decorated-name marker, so the code and the export
+cannot drift. No reader of these statics is left in retail; the vftable/vbtable mirrors are unchanged (that is
+the U16 cutover remainder).
+
+`diff_rs_u7` was red at HEAD with 420 mismatches, all one cause: since the U16 local tables, the
+MaterialResource's MaterialConfig subobject carries this module's `??_7MaterialConfig@Jet@@6B@` mirror
+(`RsMaterialConfigSetVtable`), but the fixture only accepted the retail table's address and labelled the
+value "OTHER". The table is now resolved per side. With the fix: 500 rounds, 10 000 checks, **0 mismatches**.
+Same fixture: `diff_rs_u8` 512 cases and `diff_rs_u9` (64 rounds, 209 802 trace entries) green, `diff_rs_u6b`
+and `diff_rs_u6c2` 200 rounds each green. `check_exports.py --forbid-dll RenderSystem_7c_orig.dll`:
+2687 exports, missing/wrong 0, extra 0. Two suites stay red at HEAD with and without this change (not a
+regression): `diff_rs_u6c` dies in the DisplayTexture format-table path ("entry -6905400", then a fault) and
+`diff_rs_u6d` reports one shared-texture cache flag per scenario ("cacheA 0" vs "cacheA 1"). Both are U16
+stand-alone fallbacks and remain open. A menu check of this build is still pending.

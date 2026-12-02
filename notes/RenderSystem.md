@@ -1113,3 +1113,29 @@ verified.
 The Acela window/body overbright seen at some Railyard angles reproduces with the retail
 RenderSystem DLL on the same asset. It is an asset/alpha defect, not this module. Material fields
 and the alpha/depth setters match retail. The material-plugin UID fix remains valid.
+
+## U7: the shared data statics migrated (2026-12-03)
+
+The seven U7 data exports are owned by the module now (`MaterialStatics.cpp`), not mirrored from retail:
+
+| Export | Value built at load |
+|---|---|
+| `Material::DecoratedTypeToken` | PString node "m." |
+| `Material::STRING_NOT_FOUND` | PString node "StringNotFound" |
+| `MaterialPlugin::PluginGroupName` | PString node "Materials" |
+| `MaterialPlugin::PluginGroupUID` | the GUID `C58F5BDE-D667-43f9-8ACE-86BF5B3EEA08` |
+| `Material::results`, `MaterialManager::results` | pointer to the one "RES_UNKNOWN" text (retail shares the literal at 0x10070fac) |
+| `Material::uniqueMatId` | zero counter, advanced by `RsMatNextUniqueId` |
+
+Retail's objects are zero-filled BSS filled by its CRT initialisers, so the port's load-time build is the same
+event one module earlier: the PString nodes go through the shared cache (interned: with both modules loaded the
+nodes are the same objects) and hold their one reference for the module's lifetime, like the retail statics.
+`RsMatNextUniqueId` no longer advances the original's counter first; `MaterialInstance.cpp`'s
+`DecoratedTypeToken()` reads the exported static instead of its own local fallback, so the export and the code
+cannot disagree. `diff_rs_u8`/`diff_rs_u9`/`diff_rs_u6d` behaviour is unchanged by this.
+
+Fixture note: `diff_rs_u7` compared the MaterialConfig subobject's vtable against the retail table's address
+only. Since the U16 local tables the port installs its own `??_7MaterialConfig@Jet@@6B@` mirror
+(`RsMaterialConfigSetVtable` in MaterialConfigExtract.cpp), so the fixture resolves the table per side.
+500 rounds, 10 000 checks, 0 mismatches. `diff_rs_u6c` (format-table crash) and `diff_rs_u6d` ("cacheA" flag)
+remain red as before the change; see MODLOG.

@@ -26,7 +26,7 @@ https://discord.gg/DmqMJGtCZ
 ## 📊 Progress
 
 <!-- progress:start -->
-Measured by code size: a finished module counts whole, a partial one by the code behind the exports that are already ours (`tools/progress.py`, 2026-11-29).
+Measured by code size: a finished module counts whole, a partial one by the code behind the exports that are already ours (`tools/progress.py`, 2026-12-03).
 
 ```
 🌍 Whole game         █████░░░░░░░░░░░░░░░░░░░░░░░░░  18.2 %   6,312 KB left of 7,719
@@ -72,7 +72,7 @@ Plan steps finished: 9 of 11 (`PORT_PLAN.md`). After the 32-bit replacement come
 | 🎨 **Graphics** | | | | |
 | Render2DCore_7c | 17 KB | 167 | 85/85 | ✅ done |
 | RenderSystem_7c | 351 KB | 3,628 | 2687/2687 | ✅ done |
-| Render3DCore_7c | 458 KB | 3,168 | 2500/2500 | 🟡 cutover |
+| Render3DCore_7c | 458 KB | 3,168 | 2500/2500 | ✅ done |
 | Render3DFoundation_7c | 194 KB | 1,453 | 0/1084 | ⬜ not started |
 | Render3DExtension_7c | 38 KB | 326 | 0/186 | ⬜ not started |
 | RenderOpenGL_7c | 135 KB | 944 | 51/51 | 🟡 partial |
