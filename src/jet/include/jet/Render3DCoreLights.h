@@ -16,8 +16,9 @@
 // All virtuals are __cdecl (this on the stack); constructors and the derived assignments are __thiscall, while
 // Light's own assignment is __cdecl, as the mangled names say.
 //
-// The BatchCalculateDiffuse overrides call the original method through Render3DCore_7c_orig.dll; they need the
-// display, material and vertex-item units. CubeMapLight's is the shared empty function.
+// The BatchCalculateDiffuse overrides are local: they cache the light position/direction in the fields at
+// +0x180 (SpotLight's position at +0x1a8) once per lighting begin and add the per-vertex diffuse sums through
+// Display::ConvertColor. CubeMapLight's override is the shared empty function.
 #pragma once
 
 #include <jet/InputSystem.h>
@@ -121,9 +122,9 @@ public:
 protected:
     void __cdecl InitInstance(OmniLight& instance) const;
 
-    float unknown180;  // +0x180 the constant/linear/quadratic attenuation copies
-    float unknown184;  // +0x184
-    float unknown188;  // +0x188
+    mutable float unknown180;  // +0x180 the cached light position written by BatchCalculateDiffuse
+    mutable float unknown184;  // +0x184
+    mutable float unknown188;  // +0x188
 };
 JET_LAYOUT32(sizeof(OmniLight) == 0x18c);
 
@@ -152,9 +153,9 @@ public:
 protected:
     void __cdecl InitInstance(ParallelLight& instance) const;
 
-    float unknown180;             // +0x180
-    float unknown184;             // +0x184
-    float unknown188;             // +0x188
+    mutable float unknown180;             // +0x180 the cached light direction written by BatchCalculateDiffuse
+    mutable float unknown184;             // +0x184
+    mutable float unknown188;             // +0x188
     mutable Vector3 lightDirection;        // +0x18c
     mutable Quaternion globalOrientation;  // +0x198
 };
@@ -179,9 +180,9 @@ public:
 protected:
     void __cdecl InitInstance(SpotLight& instance) const;
 
-    float unknown1a8;  // +0x1a8
-    float unknown1ac;  // +0x1ac
-    float unknown1b0;  // +0x1b0
+    mutable float unknown1a8;  // +0x1a8 the cached light position written by BatchCalculateDiffuse
+    mutable float unknown1ac;  // +0x1ac
+    mutable float unknown1b0;  // +0x1b0
 };
 JET_LAYOUT32(sizeof(SpotLight) == 0x1b4);
 

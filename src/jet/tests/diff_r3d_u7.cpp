@@ -7,8 +7,10 @@
 // including signed zero, infinities and quiet/signalling NaNs. Virtual slots are exercised through the object's
 // own vtable with the slot signatures the assembly shows (position/direction slots are cdecl, this on the stack).
 //
-// The BatchCalculateDiffuse methods are forwarded and not exercised (they need Display, Material and vertex
-// items); CubeMapLight's is empty and is checked through the vtable only for the slot mapping.
+// The BatchCalculateDiffuse methods are exercised through their exports: identical position/normal/colour items,
+// world and view matrices and material blocks feed each side's own object; the colour items and the object bytes
+// (the +0x180/+0x1a8 caches and the lighting-begin flag) must match. The display parameter is unused by the four
+// real bodies and passed as null; CubeMapLight's override is the shared empty function.
 //
 // usage: diff_r3d_u7.exe <dir with Render3DCore_7c.dll, Render3DCore_7c_orig.dll and the Jet modules> [rounds]
 #include <windows.h>
@@ -242,6 +244,15 @@ using SetReferenceFrameFunc = void(__cdecl*)(void*, const Vec3*, const Quat*);
 using RotateMatFunc = void(__cdecl*)(void*, const Mat3*);
 using RotateQuatFunc = void(__cdecl*)(void*, const Quat*);
 
+// BatchCalculateDiffuse: VertexItemPtr<T, ...> is {stride, data} (8 bytes) for the position, normal and colour
+// items; the two matrices are by reference and the material is a plain pointer
+struct BatchItems {
+    unsigned int stride;
+    float* data;
+};
+using BatchFunc = void(__cdecl*)(const void*, void*, int, BatchItems, BatchItems, BatchItems, const void*, const void*,
+                                 void*);
+
 struct Api {
     Ctor0 ambient0, omni0, spot0, parallelClosure;
     CtorType lightType0, lightType, parallelType;
@@ -277,6 +288,7 @@ struct Api {
     SetReferenceFrameFunc cubeSetReferenceFrame;
     RotateMatFunc cubeRotateMat, cubeSelfRotateMat;
     RotateQuatFunc cubeRotateQuat, cubeSelfRotateQuat;
+    BatchFunc ambientBatch, omniBatch, parallelBatch, spotBatch, cubeBatch;
 };
 
 static Api Load(int side)
@@ -385,6 +397,27 @@ static Api Load(int side)
     a.getRange = RsProc<GetFloatFunc>(side, "?GetRange@DisplayLight@Jet@@QBAMXZ");
     a.getSpotExponent = RsProc<GetFloatFunc>(side, "?GetSpotExponent@DisplayLight@Jet@@QBAMXZ");
     a.getSpotCutoff = RsProc<GetFloatFunc>(side, "?GetSpotCutoff@DisplayLight@Jet@@QBAMXZ");
+
+    a.ambientBatch = Proc<BatchFunc>(
+        side, "?BatchCalculateDiffuse@AmbientLight@Jet@@UBAXPAVDisplay@2@HV?$VertexItemPtr@VVector3@Jet@@"
+             "V?$VertexItemPtr@$$CBVVector3@Jet@@VVIPConstHelper@2@@2@@2@1V?$VertexItemPtr@KV?$VertexItemPtr@$$"
+             "CBKVVIPConstHelper@Jet@@@Jet@@@2@ABVMatrix4@2@3PAVMaterial@2@@Z");
+    a.omniBatch = Proc<BatchFunc>(
+        side, "?BatchCalculateDiffuse@OmniLight@Jet@@UBAXPAVDisplay@2@HV?$VertexItemPtr@VVector3@Jet@@"
+             "V?$VertexItemPtr@$$CBVVector3@Jet@@VVIPConstHelper@2@@2@@2@1V?$VertexItemPtr@KV?$VertexItemPtr@$$"
+             "CBKVVIPConstHelper@Jet@@@Jet@@@2@ABVMatrix4@2@3PAVMaterial@2@@Z");
+    a.parallelBatch = Proc<BatchFunc>(
+        side, "?BatchCalculateDiffuse@ParallelLight@Jet@@UBAXPAVDisplay@2@HV?$VertexItemPtr@VVector3@Jet@@"
+             "V?$VertexItemPtr@$$CBVVector3@Jet@@VVIPConstHelper@2@@2@@2@1V?$VertexItemPtr@KV?$VertexItemPtr@$$"
+             "CBKVVIPConstHelper@Jet@@@Jet@@@2@ABVMatrix4@2@3PAVMaterial@2@@Z");
+    a.spotBatch = Proc<BatchFunc>(
+        side, "?BatchCalculateDiffuse@SpotLight@Jet@@UBAXPAVDisplay@2@HV?$VertexItemPtr@VVector3@Jet@@"
+             "V?$VertexItemPtr@$$CBVVector3@Jet@@VVIPConstHelper@2@@2@@2@1V?$VertexItemPtr@KV?$VertexItemPtr@$$"
+             "CBKVVIPConstHelper@Jet@@@Jet@@@2@ABVMatrix4@2@3PAVMaterial@2@@Z");
+    a.cubeBatch = Proc<BatchFunc>(
+        side, "?BatchCalculateDiffuse@CubeMapLight@Jet@@UBAXPAVDisplay@2@HV?$VertexItemPtr@VVector3@Jet@@"
+             "V?$VertexItemPtr@$$CBVVector3@Jet@@VVIPConstHelper@2@@2@@2@1V?$VertexItemPtr@KV?$VertexItemPtr@$$"
+             "CBKVVIPConstHelper@Jet@@@Jet@@@2@ABVMatrix4@2@3PAVMaterial@2@@Z");
     return a;
 }
 
@@ -846,6 +879,108 @@ int main(int argc, char** argv)
             Check(FBits(api[0].getSpotCutoff(live2[0])) == FBits(api[1].getSpotCutoff(live2[1])), "SpotLight cutoff");
             Check(FBits(api[0].getSpotExponent(live2[0])) == FBits(api[1].getSpotExponent(live2[1])),
                   "SpotLight exponent");
+        }
+
+        // BatchCalculateDiffuse: the colour items, the cache fields at +0x180/+0x1a8 and the lighting-begin flag
+        {
+            struct Mat16 {
+                float m[16];
+            };
+            const int count = awkward ? Pick(0, 3) : Pick(1, 8);
+            const unsigned int posStride = Pick(0, 1) ? 12u : 16u;
+            const unsigned int nrmStride = Pick(0, 1) ? 12u : 24u;
+            const unsigned int colStride = Pick(0, 1) ? 4u : 8u;
+            unsigned char posBuf[8 * 24], nrmBuf[8 * 24];
+            unsigned char colBuf[2][8 * 8];
+            std::memset(posBuf, 0, sizeof posBuf);
+            std::memset(nrmBuf, 0, sizeof nrmBuf);
+            for (int v = 0; v < 8; ++v) {
+                const Vec3 pv = RandomVec(awkward);
+                const Vec3 nv = RandomVec(awkward);
+                std::memcpy(posBuf + v * posStride, &pv, sizeof pv);
+                std::memcpy(nrmBuf + v * nrmStride, &nv, sizeof nv);
+            }
+            unsigned long colInit[8];
+            for (unsigned long& c : colInit) c = rng();
+            for (int s = 0; s < 2; ++s) {
+                std::memset(colBuf[s], 0, sizeof colBuf[0]);
+                for (int v = 0; v < 8; ++v) std::memcpy(colBuf[s] + v * colStride, &colInit[v], 4);
+            }
+            Mat16 world, view;
+            for (float& f : world.m) f = awkward ? Awkward() : FRange(-2.0f, 2.0f);
+            for (float& f : view.m) f = awkward ? Awkward() : FRange(-2.0f, 2.0f);
+            unsigned char matBuf[0x60];
+            void* material = nullptr;
+            if (Pick(0, 1)) {
+                for (int i = 0; i < 0x60 / 4; ++i) {
+                    const float f = awkward ? Awkward() : FRange(-1.0f, 1.0f);
+                    std::memcpy(matBuf + i * 4, &f, 4);
+                }
+                material = matBuf;
+            }
+            const BatchItems posItem{posStride, reinterpret_cast<float*>(posBuf)};
+            const BatchItems nrmItem{nrmStride, reinterpret_cast<float*>(nrmBuf)};
+
+            for (int cls = 0; cls < 5; ++cls) {
+                const int size =
+                    cls == 0 ? kAmbient : cls == 1 ? kOmni : cls == 2 ? kParallel : cls == 3 ? kSpot : kCubeMap;
+                const BatchFunc batch[2] = {
+                    cls == 0    ? api[0].ambientBatch
+                    : cls == 1  ? api[0].omniBatch
+                    : cls == 2  ? api[0].parallelBatch
+                    : cls == 3  ? api[0].spotBatch
+                                : api[0].cubeBatch,
+                    cls == 0    ? api[1].ambientBatch
+                    : cls == 1  ? api[1].omniBatch
+                    : cls == 2  ? api[1].parallelBatch
+                    : cls == 3  ? api[1].spotBatch
+                                : api[1].cubeBatch};
+                for (int s = 0; s < 2; ++s) {
+                    std::memset(dstBuf[0], 0xCD, size);
+                    switch (cls) {
+                    case 0:
+                        api[s].ambientRGB(dstBuf[0], &pos, radius, &color);
+                        break;
+                    case 1:
+                        api[s].omniRGB(dstBuf[0], &pos, radius, &color);
+                        break;
+                    case 2:
+                        api[s].parallelPos(dstBuf[0], &pos, &quat, radius, &color, 3);
+                        break;
+                    case 3:
+                        api[s].spotPos(dstBuf[0], &pos, &quat, radius, cutoff, exponent, &color);
+                        break;
+                    default: {
+                        void* tex = nullptr;
+                        api[s].cubePos(dstBuf[0], &pos, &quat, &tex, radius, &color);
+                        break;
+                    }
+                    }
+                    const BatchItems colItem{colStride, reinterpret_cast<float*>(colBuf[s])};
+                    batch[s](dstBuf[0], nullptr, count, posItem, nrmItem, colItem, &world, &view, material);
+                    batch[s](dstBuf[0], nullptr, count, posItem, nrmItem, colItem, &world, &view, material);
+                    api[s].lightSetLightingBegin(dstBuf[0]);
+                    batch[s](dstBuf[0], nullptr, count, posItem, nrmItem, colItem, &world, &view, material);
+                    std::memcpy(snap[s], dstBuf[0], size);
+                    if (cls == 0)
+                        api[s].ambientDtor(dstBuf[0]);
+                    else if (cls == 1)
+                        api[s].omniDtor(dstBuf[0]);
+                    else if (cls == 2)
+                        api[s].parallelDtor(dstBuf[0]);
+                    else if (cls == 3)
+                        api[s].spotDtor(dstBuf[0]);
+                    else
+                        api[s].cubeDtor(dstBuf[0]);
+                }
+                CheckSnapshot(cls == 0      ? "BatchCalculateDiffuse AmbientLight"
+                              : cls == 1    ? "BatchCalculateDiffuse OmniLight"
+                              : cls == 2    ? "BatchCalculateDiffuse ParallelLight"
+                              : cls == 3    ? "BatchCalculateDiffuse SpotLight"
+                                            : "BatchCalculateDiffuse CubeMapLight",
+                              snap[0], snap[1], size);
+                Check(SameBytes(colBuf[0], colBuf[1], sizeof colBuf[0]), "BatchCalculateDiffuse colours");
+            }
         }
 
         // InitInstance on a constructed destination (the bounding volume becomes a heap object, so compare fields)

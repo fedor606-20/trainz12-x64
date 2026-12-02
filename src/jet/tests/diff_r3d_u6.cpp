@@ -137,12 +137,33 @@ bool IsExecutable(const void* p)
                                                        PAGE_EXECUTE_WRITECOPY)) != 0;
 }
 
+// A vtable entry counts only when it points into the .text of the module that owns the vtable. The plain
+// executability test above overshoots into neighbouring data whose pages can look executable (the same
+// heuristic was replaced in diff_r3d_u10); the module-relative scan is deterministic.
+bool IsVtableCode(const void* vtable, const void* p)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(vtable, &mbi, sizeof mbi) || !mbi.AllocationBase) return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+    const IMAGE_DOS_HEADER* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const IMAGE_NT_HEADERS* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if (std::memcmp(sec->Name, ".text", 5) != 0) continue;
+        const uintptr_t lo = base + sec->VirtualAddress;
+        return addr >= lo && addr < lo + sec->Misc.VirtualSize;
+    }
+    return false;
+}
+
 unsigned VtableLength(const void* object, void** exportedVtable)
 {
     void* const vt = *reinterpret_cast<void* const*>(object);
     if (exportedVtable) *exportedVtable = vt;
     unsigned n = 0;
-    while (n < 0x200 && IsExecutable(reinterpret_cast<void**>(vt)[n])) ++n;
+    while (n < 0x200 && IsVtableCode(vt, reinterpret_cast<void**>(vt)[n])) ++n;
     return n;
 }
 

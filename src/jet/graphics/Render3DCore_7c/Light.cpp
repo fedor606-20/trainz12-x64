@@ -8,11 +8,12 @@
 // methods (Slot2 itself is a naked bridge because its declared signature has no argument).
 //
 // Cross-unit work stays in the original: the bounding volume's change notifications and global recalculation
-// come from Render3DCore_7c_orig.dll, the display-light fields from RenderSystem_7c, and BatchCalculateDiffuse
-// is forwarded. DisplayLight field copies are repeated here with x87, because the original's
+// come from Render3DCore_7c_orig.dll, and the display-light fields come from RenderSystem_7c.
+// DisplayLight field copies are repeated here with x87, because the original's
 // InitInstance/operator= quiet a signalling NaN and the local RenderSystem copy does not.
 #include <jet/Render3DCoreBounds.h>
 #include <jet/Render3DCoreLights.h>
+#include <jet/RenderSystem.h>
 
 #include <windows.h>
 
@@ -388,18 +389,46 @@ bool __cdecl AmbientLight::IsOfType(int id) const
     return id == 6 || id == 5 || id == 1;
 }
 
-// 0x8250: needs Display::ConvertColor and the vertex items; call the original method on our object
+// 0x8250: the light's ambient colour (through the material's diffuse block at +0x44 when one is given) is
+// converted once and added to every colour item; the destination alpha is kept. The colours advance by the
+// item stride; positions, normals and the matrices are not read here.
 void __cdecl AmbientLight::BatchCalculateDiffuse(Display* display, int count, LightVertexPtr positions,
                                                  LightVertexPtr normals, LightColorPtr colors, const Matrix4& world,
                                                  const Matrix4& view, Material* material) const
 {
-    using Fn = void(__cdecl*)(const AmbientLight*, Display*, int, LightVertexPtr, LightVertexPtr, LightColorPtr,
-                              const Matrix4&, const Matrix4&, Material*);
-    static Fn fn = OrigProc<Fn>(
-        "?BatchCalculateDiffuse@AmbientLight@Jet@@UBAXPAVDisplay@2@HV?$VertexItemPtr@VVector3@Jet@@V?$VertexItemPtr@$$"
-        "CBVVector3@Jet@@VVIPConstHelper@2@@2@@2@1V?$VertexItemPtr@KV?$VertexItemPtr@$$CBKVVIPConstHelper@Jet@@@Jet@@@2@"
-        "ABVMatrix4@2@3PAVMaterial@2@@Z");
-    if (fn) fn(this, display, count, positions, normals, colors, world, view, material);
+    (void)display;
+    (void)positions;
+    (void)normals;
+    (void)world;
+    (void)view;
+
+    const Color& ambient = GetAmbient();
+    Color scaled;
+    const Color* source;
+    if (material) {
+        const float* const m = reinterpret_cast<const float*>(material);
+        scaled.r = fmul(ambient.r, m[0x44 / 4]);
+        scaled.g = fmul(ambient.g, m[0x48 / 4]);
+        scaled.b = fmul(ambient.b, m[0x4c / 4]);
+        scaled.a = m[0x50 / 4];
+        source = &scaled;
+    } else {
+        source = &ambient;
+    }
+    const unsigned long packed = Display::ConvertColor(*source);
+
+    unsigned long* out = colors.data;
+    for (int i = 0; i < count; ++i) {
+        const unsigned long d = *out;
+        unsigned int b0 = (d & 0xff) + (packed & 0xff);
+        if (b0 > 0xff) b0 = 0xff;
+        unsigned int b1 = ((d >> 8) & 0xff) + ((packed >> 8) & 0xff);
+        if (b1 > 0xff) b1 = 0xff;
+        unsigned int b2 = ((d >> 16) & 0xff) + ((packed >> 16) & 0xff);
+        if (b2 > 0xff) b2 = 0xff;
+        *out = b0 | (d & 0xff000000) | (b2 << 16) | (b1 << 8);
+        out = reinterpret_cast<unsigned long*>(reinterpret_cast<unsigned char*>(out) + colors.stride);
+    }
 }
 
 // slot 4: the shared empty SetLightDirection

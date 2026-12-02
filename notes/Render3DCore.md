@@ -79,7 +79,7 @@ the original's until the units that read and write them move together, as in Ren
 | U5a | materials and plugins: `Material`, `NoTexture`, `OneTexture*`, `Gloss`, `Reflective`, `Billboard`, `AutoTex`, `ColorOneTexture`, `MVHSelect`, `GenericShader` | 196/374 | 🟡 state/lifetime/plugins done; render/chunk paths wait on U6 integration |
 | U5b | MultiPass family: `MultiPassRenderState`, `MultiPassLightRender`, materials/plugins/chunks | 44/254 | 🟡 leaves done; second pass after U5a/U4/U6 |
 | U6 | geometry chunks: `GeometryChunkTemplate` / `GeometryChunkNmlTemplate` instantiations and `GenericGeometryChunk*` | 13/13 | ✅ 2026-11-24; 58 template instantiations header-only |
-| U7 | lights: `Light`, `AmbientLight`, `OmniLight`, `ParallelLight`, `SpotLight`, `CubeMapLight` | 89/95 | ✅ 2026-11-24; 6 `BatchCalculateDiffuse`/closure forward |
+| U7 | lights: `Light`, `AmbientLight`, `OmniLight`, `ParallelLight`, `SpotLight`, `CubeMapLight` | 95/95 | ✅ 2026-12-03; the four `BatchCalculateDiffuse` bodies and the `ParallelLight` closure are local |
 | U8 | `Camera`, `ViewPort`, `DebugViewPort`: frustum, clip planes, view-cone and oriented-box maths, traversal | 144/159 | ✅ 2026-11-24; 15 viewport/camera paths forward |
 | U9a | `Particle`, `ParticleAlias`, `ParticleStructure`, `ViewPortParticle`, `ITree<Particle>` | 143/149 | ✅ 2026-11-24 |
 | U9b | `AttachmentPoint/Observer`, `Cell`, `Portal` families, `Mirror`, `ReferencePoint`, `Location`, `Corona`, `Function`, bone/skeleton modifiers | 113/209 | ✅ 2026-11-24; camera/display paths forward |

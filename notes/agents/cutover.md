@@ -63,10 +63,16 @@ Result: all 35 `diff_r3d_*` suites pass. u3 reports 1961 NaN-payload-only differ
 | `ViewPort.cpp` | 8 | `RenderLayer`, `Begin`, `End`, `Render`, `Update`, `GetElementAt`, `GetAllWithin` |
 | `Bones.cpp` | 8 | `BoneBlender::UpdateBoneModifiers`, `SkeletonModifier::Add/InsertBefore x2/InsertAfter x2/SwitchParticles/AddToBoneBlenders` |
 | `Particle.cpp` | 3 | `TestCollisionGeometry`, `TestCollision`, `SetCell` || `ParticleStructure.cpp` | 3 | `EnumerateAttachmentPoints` x2, `SetCurrentReferencePoint` — both blocked on cross-module dependencies: the enumeration is a `__RTDynamicCast` against the original's RTTI descriptors (0x100c12e0 AttachmentPoint / 0x100c127c Particle) and `SetCurrentReferencePoint` (0x10053a30) needs the scene unit's pose maths and the `ReferencePointList` chunk walk. They become local with a cross-module-RTTI story (or an RTTI-free `IsOfType` equivalence check) and a transcribed pose builder (2026-11-29) |
-| `PointLights.cpp`, `Light.cpp` | 4 | the four `BatchCalculateDiffuse` bodies |
 | `DebugViewPort.cpp` | 2 | `Update`, `Render` |
 | `SimpleRemainCamera.cpp` | 3 | the three portal/warp `Camera` constructors |
 | `U9bBridge.cpp`, `U9bRem.cpp` | 8 | six original RVAs for `Cell::Cull/AddAllToVisible`, `PhysicalPortal::Traverse/Enter/Leave`, `VirtualPortal::CreateCamera`; two `CellNode` helpers at 0x1d1c0/0x1d850 |
+
+Batch 3 (2026-12-03) removed the four `BatchCalculateDiffuse` forwarders (`AmbientLight`, `OmniLight`,
+`ParallelLight`, `SpotLight`; `CubeMapLight`'s empty override was already local). The bodies are transcriptions
+of 0x10008250 / 0x100426c0 / 0x1004d9e0 / 0x10070800 in `Light.cpp` and `PointLights.cpp`, including the
++0x180/+0x1a8 lighting-begin caches, the 0x10008c10 3x3 product helper, the LUT-seeded x87 square root and
+msvcr80's `_CIpow` (through `RenderSystem_7c/LegacyPower.h`). `diff_r3d_u7` exercises them: 80,000 checks,
+0 mismatches over 500 rounds.
 
 ## What is still forwarded (by address or vtable)
 
@@ -90,7 +96,7 @@ Result: all 35 `diff_r3d_*` suites pass. u3 reports 1961 NaN-payload-only differ
    the ViewPoint/RenderKernel layout, UpdateViewCone/GetClippingPlanes the frustum math).
 5. `ViewPort` eight; `diff_r3d_u8` covers most traversal entry points.
 6. `Bones` eight; `diff_r3d_simple_rem`/`u9b2` have the modifier fixtures.
-7. The four `BatchCalculateDiffuse` bodies; `u7` has the fixture.
+7. ~~The four `BatchCalculateDiffuse` bodies; `u7` has the fixture.~~ Done 2026-12-03 (batch 3).
 8. `U9b` octree/portal RVAs; the largest remaining piece (private helpers, display state save/restore).
 9. Vtables/data: `MultiPassState`, `U5aFinal` descriptors, `U5aRem` caches (rewrite the cache test first),
    `U11Plugins`.
