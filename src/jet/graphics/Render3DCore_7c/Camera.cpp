@@ -940,7 +940,8 @@ void __cdecl Camera::AlignToTarget(const Vector3& target, const Vector3& up)
     Vector3 right{SubSS(MulSS(up.z, d.y), MulSS(up.y, d.z)), SubSS(MulSS(up.x, d.z), MulSS(up.z, d.x)),
                   SubSS(MulSS(up.y, d.x), MulSS(up.x, d.y))};
     Vector3 second;
-    if (LengthFast(right) <= 0.0001f) {
+    // the retail compare is x87 FCOMIP/JBE, which takes the degenerate branch for an unordered length too
+    if (!(LengthFast(right) > 0.0001f)) {
         right = Vector3{1.0f, 0.0f, 0.0f};
         second = Vector3{0.0f, 1.0f, 0.0f};
     } else {

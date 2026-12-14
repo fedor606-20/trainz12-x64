@@ -67,8 +67,12 @@ at every step and catches mistakes while they are small.
   and route thumbnail. One optional retail-data mirror literal remains. Still open: clean
   differential fixture and all `diff_rs_*`, OpenGL/DirectX9/NullRender launches, driving
   session and clean exit. See MODLOG "RenderSystem U16: independent module".
-- Phase 2, Render3DCore_7c: U0 proxy and U1a `AxisAlignedBox` are ours (25/2500 exports; `diff_r3d_u1` 29,000
-  checks, 0 mismatches). U1b is the remaining `AxisAlignedBox` interactions plus `Plane`; see `notes/Render3DCore.md`.
+- Phase 2, Render3DCore_7c: the export layer is complete (2500/2500) and the runtime cutover is in batches:
+  cross-unit calls and Cell, Camera transforms and bodies, the four `BatchCalculateDiffuse` lights, and the
+  seven `ViewPort` traversal/render slots (incl. the hit tests through msvcr80's `__RTDynamicCast`) are local.
+  Still forwarded: the Bones eight, `DebugViewPort::Update/Render`, three `Particle` collision methods, the
+  `ParticleStructure` trio, three portal Camera constructors and the U9b octree/portal RVAs;
+  see `notes/agents/cutover.md`.
 
 ## Next steps (one fresh session each; read MODLOG.md first, work sequentially to save the usage limit)
 After each step, refresh the README progress block: `python -I tools/progress.py --exports D:/trainz12-decomp/exports --write`.

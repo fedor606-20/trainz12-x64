@@ -2,16 +2,22 @@
 //
 // 0xf4 bytes; see Render3DCoreCamera.h for the offsets. The Layer base is the local RenderSystem implementation:
 // its constructor/destructor/assignment and ConvertToWindow are called by name. The embedded ViewPoint (+0x84,
-// 0x70 bytes) belongs to the U9 scene unit; only its block is touched here and its heap children are the
-// original's. Rendering/traversal slots (Begin, End, Render, Update, RenderLayer, hit tests) still forward to
-// Render3DCore_7c_orig.dll, because they walk ViewPoint and the caches, which are other units.
+// 0x70 bytes) is the local U9 scene implementation; its heap children are managed by SimpleRemainViewPoint.cpp.
+// The seven traversal/render slots (Begin 0x10073550, End 0x100736b0, Update 0x100737f0, Render 0x100738d0,
+// GetElementAt 0x10073b40, GetAllWithin 0x10073c10, RenderLayer 0x10073d90) are transcriptions too; they drive
+// the shared RenderSystem Display/RenderingCacheManager exports and the local ViewPoint and Camera bodies.
 #include <jet/Render3DCoreCamera.h>
+#include <jet/Geometry.h>
 #include "SimpleRemain.h"
 
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <cstring>
+#include <cstdio>
+#include <cwchar>
 #include <new>
+#include <typeinfo>
 
 namespace Jet {
 
@@ -561,55 +567,232 @@ void __cdecl ViewPort::ViewTransformPoint(Vector3& point)
     }
 }
 
-// ---- slots that still belong to the U9 scene / render caches ------------------------------------------------
+// ---- the seven traversal/render slots (U8 cutover batch 5) ---------------------------------------------------
 
-void __cdecl ViewPort::RenderLayer(SystemResourceViewerList& list)
+namespace {
+
+// One trace handle per slot: the retail bodies keep a module static (0x100dc65c / 0x100dc660), register the
+// point on first use and call TracePoint with the stored handle afterwards.
+int g_updateTrace = -1;
+int g_renderTrace = -1;
+
+// The retail Display object carries the viewport record Begin/End maintain at +0x0c..+0x38: the scale of the
+// extents inside the clipped rect (+0x0c/+0x10) and its origin (+0x14/+0x18), the clipped rect (+0x1c..+0x28)
+// and the unclipped extents (+0x2c..+0x38). No reader of it is local; the bytes are kept exact anyway.
+struct DisplayViewportRecord {
+    float scaleX;   // +0x0c extents.w / clipped.w
+    float scaleY;   // +0x10 extents.h / clipped.h
+    float offsetX;  // +0x14 extents.x - clipped.x
+    float offsetY;  // +0x18 extents.y - clipped.y
+    Rect clipped;   // +0x1c x0, y0, w, h (y window space)
+    Rect full;      // +0x2c the layer extents
+};
+JET_LAYOUT32(sizeof(DisplayViewportRecord) == 0x30);
+
+DisplayViewportRecord& ViewRecord(Display* display)
 {
-    using Fn = void(__cdecl*)(ViewPort*, SystemResourceViewerList&);
-    static Fn fn = OrigProc<Fn>("?RenderLayer@ViewPort@Jet@@UAAXAAV?$FastDynamicArray@PAVSystemResourceViewer@Jet@@$0N@U?$Less@PAVSystemResourceViewer@Jet@@PAV12@@2@@2@@Z");
-    if (fn) fn(this, list);
+    return *reinterpret_cast<DisplayViewportRecord*>(reinterpret_cast<char*>(display) + 0x0c);
 }
 
+RenderingCacheManager* CacheManager(RenderKernel* kernel)
+{
+    return reinterpret_cast<RenderingCacheManager*>(reinterpret_cast<unsigned char*>(kernel) + 0x6c);
+}
+
+// The retail hit tests cast the camera's scene (an Element*) to Particle with msvcr80's __RTDynamicCast
+// against the module's own RTTI descriptors (Element 0x100c1260, Particle 0x100c127c). The runtime compares
+// the descriptors it walks against the two passed pointers, so the pair has to come from the module that
+// built the object: this module's pair for our objects and the renamed original's pair for its own (the
+// differential fixture drives both). An object from any other module (trainz.exe) fails both attempts, which
+// is what the retail body does with its own pair.
+using DynamicCastFn = void* (__cdecl*)(void*, long, void*, void*, int);
+
+DynamicCastFn LegacyDynamicCast()
+{
+    // the retail body calls msvcr80's walker; our own CRT's copy is the fallback outside the game process
+    static DynamicCastFn cast = []() -> DynamicCastFn {
+        HMODULE crt = GetModuleHandleA("msvcr80.dll");
+        if (crt == nullptr) {
+            // SxS can load the legacy CRT in a different activation context
+            const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+            if (snapshot != INVALID_HANDLE_VALUE) {
+                MODULEENTRY32W entry{};
+                entry.dwSize = sizeof entry;
+                for (BOOL ok = Module32FirstW(snapshot, &entry); ok; ok = Module32NextW(snapshot, &entry)) {
+                    if (_wcsicmp(entry.szModule, L"msvcr80.dll") == 0) {
+                        crt = entry.hModule;
+                        break;
+                    }
+                }
+                CloseHandle(snapshot);
+            }
+        }
+        if (crt)
+            if (FARPROC fn = GetProcAddress(crt, "__RTDynamicCast")) return reinterpret_cast<DynamicCastFn>(fn);
+        if (HMODULE ours = GetModuleHandleA("vcruntime140.dll"))
+            if (FARPROC fn = GetProcAddress(ours, "__RTDynamicCast")) return reinterpret_cast<DynamicCastFn>(fn);
+        return nullptr;
+    }();
+    return cast;
+}
+
+void* CastToParticle(Element* element, void* elementDesc, void* particleDesc)
+{
+    if (element == nullptr || elementDesc == nullptr) return nullptr;
+    DynamicCastFn cast = LegacyDynamicCast();
+    return cast ? cast(element, 0, elementDesc, particleDesc, 0) : nullptr;
+}
+
+Particle* AsParticle(Element* element)
+{
+    if (element == nullptr) return nullptr;
+    void* ourElement = const_cast<void*>(static_cast<const void*>(&typeid(Element)));
+    void* ourParticle = const_cast<void*>(static_cast<const void*>(&typeid(Particle)));
+    if (void* p = CastToParticle(element, ourElement, ourParticle)) return static_cast<Particle*>(p);
+    HMODULE orig = OrigModule();
+    if (orig == nullptr) return nullptr;
+    // the original's Element/Particle TypeDescriptors (image RVAs 0xc1260 / 0xc127c, not exported)
+    auto* origElement = reinterpret_cast<void*>(reinterpret_cast<char*>(orig) + 0xc1260);
+    auto* origParticle = reinterpret_cast<void*>(reinterpret_cast<char*>(orig) + 0xc127c);
+    return static_cast<Particle*>(CastToParticle(element, origElement, origParticle));
+}
+
+}  // namespace
+
+// 0x10073550: cache begin, then the clipped viewport record, the depth/alpha defaults and the 3D projection.
 void __cdecl ViewPort::Begin()
 {
-    using Fn = void(__cdecl*)(ViewPort*);
-    static Fn fn = OrigProc<Fn>("?Begin@ViewPort@Jet@@UAAXXZ");
-    if (fn) fn(this);
+    if (Layer::GetLayerManager() == nullptr) return;
+    RenderKernel* kernel = Kernel();
+    Display* display = kernel->GetDisplay();
+    CacheManager(kernel)->Begin(display, this, false);
+    const Size& target = display->GetTargetSize();
+    int x = extents.x;
+    int y = extents.y;
+    int x1 = extents.w + x;
+    int y1 = extents.h + y;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (target.w < x1) x1 = target.w;
+    if (target.h < y1) y1 = target.h;
+    const int w = x1 - x;
+    const int h = y1 - y;
+    DisplayViewportRecord& record = ViewRecord(display);
+    record.scaleX = static_cast<float>(extents.w) / static_cast<float>(w);
+    record.scaleY = static_cast<float>(extents.h) / static_cast<float>(h);
+    record.offsetX = static_cast<float>(extents.x - x);
+    record.offsetY = static_cast<float>(extents.y - y);
+    record.clipped.x = x;
+    record.clipped.y = y;
+    record.clipped.w = w;
+    record.clipped.h = h;
+    record.full.x = extents.x;
+    record.full.y = extents.y;
+    record.full.w = extents.w;
+    record.full.h = extents.h;
+    const Rect viewport{x, target.h - h - y, w, h};
+    display->SetViewport(viewport);
+    display->SetDepthWriteMode(true);
+    display->SetDepthTestMode(true);
+    camera->SetProjected3D(kernel);
+    display->SetAlphaTestMode(true);
+    display->SetAlphaTestFunction(static_cast<DFunction>(5), alphaMaskReference);  // DFUNCTION_GREATER
 }
 
+// 0x100736b0: cache end, the depth/lighting/alpha defaults and the unclipped extents back over the record.
 void __cdecl ViewPort::End()
 {
-    using Fn = void(__cdecl*)(ViewPort*);
-    static Fn fn = OrigProc<Fn>("?End@ViewPort@Jet@@UAAXXZ");
-    if (fn) fn(this);
+    RenderKernel* kernel = Kernel();
+    Display* display = kernel->GetDisplay();
+    CacheManager(kernel)->End(display, this);
+    display->SetDepthWriteMode(true);
+    display->SetDepthTestMode(true);
+    display->SetLightingMode(false);
+    display->SetAlphaTestMode(false);
+    DisplayViewportRecord& record = ViewRecord(display);
+    record.scaleX = 1.0f;
+    record.scaleY = 1.0f;
+    record.offsetX = 0.0f;
+    record.offsetY = 0.0f;
+    record.clipped = record.full;
 }
 
+// 0x100737f0: trace point, a traversal tick, then rebuild the embedded ViewPoint from the camera. The dt
+// argument is unused in the retail body.
+void __cdecl ViewPort::Update(float)
+{
+    if (g_updateTrace < 0) g_updateTrace = Profile::RegisterTracePoint("ViewPort::Update");
+    Profile::TracePoint(g_updateTrace);
+    ++traversalNumber;
+    auto* point = reinterpret_cast<ViewPoint*>(viewPoint);
+    point->RemoveAll();
+    point->Update(camera);
+}
+
+// 0x100738d0: trace point, stencil test off, then the ViewPoint's draw.
 void __cdecl ViewPort::Render()
 {
-    using Fn = void(__cdecl*)(ViewPort*);
-    static Fn fn = OrigProc<Fn>("?Render@ViewPort@Jet@@UAAXXZ");
-    if (fn) fn(this);
+    if (g_renderTrace < 0) g_renderTrace = Profile::RegisterTracePoint("ViewPort::Render");
+    Profile::TracePoint(g_renderTrace);
+    Display* display = Kernel()->GetDisplay();
+    display->SetStencilTestMode(false, false);
+    reinterpret_cast<ViewPoint*>(viewPoint)->Render(*this);
 }
 
-void __cdecl ViewPort::Update(float dt)
-{
-    using Fn = void(__cdecl*)(ViewPort*, float);
-    static Fn fn = OrigProc<Fn>("?Update@ViewPort@Jet@@UAAXM@Z");
-    if (fn) fn(this, dt);
-}
-
+// 0x10073b40: ray-cast the camera's scene root when the near distance is zero (or a NaN) and return the hit.
 Element* __cdecl ViewPort::GetElementAt(const Vector2& point)
 {
-    using Fn = Element*(__cdecl*)(ViewPort*, const Vector2&);
-    static Fn fn = OrigProc<Fn>("?GetElementAt@ViewPort@Jet@@UAAPAVElement@2@ABVVector2@2@@Z");
-    return fn ? fn(this, point) : nullptr;
+    Camera* cam = camera;
+    if (cam == nullptr) return nullptr;
+    // the retail guard is UCOMISS/LAHF/TEST 0x44/JNP: return null when the near distance is exactly zero (a NaN
+    // near distance is unordered and continues, like every other compare in these bodies)
+    const float nearDistance = *reinterpret_cast<const float*>(reinterpret_cast<const char*>(cam) + 0x140);
+    if (nearDistance == 0.0f) return nullptr;
+    Particle* root = AsParticle(cam->GetScene());
+    if (root == nullptr) return nullptr;
+    const Ray ray = cam->GetRay(point.x, point.y);
+    CollisionResult result;
+    result.element = nullptr;
+    result.hit = Vector3{0.0f, 0.0f, 0.0f};
+    result.distance = 100000.0f;
+    return root->TestCollision(ray, result, nullptr) ? result.element : nullptr;
 }
 
+// 0x10073c10: the clipping planes of the two points, then the scene root's hits in them, appended to the
+// caller's list. The temporary plane and particle lists are freed on the way out.
 void __cdecl ViewPort::GetAllWithin(const Vector2& a, const Vector2& b, ElementPtrList& elements)
 {
-    using Fn = void(__cdecl*)(ViewPort*, const Vector2&, const Vector2&, ElementPtrList&);
-    static Fn fn = OrigProc<Fn>("?GetAllWithin@ViewPort@Jet@@UAAXABVVector2@2@0AAV?$FastDynamicArray@PAVElement@Jet@@$0N@U?$Less@PAVElement@Jet@@PAV12@@2@@2@@Z");
-    if (fn) fn(this, a, b, elements);
+    Camera* cam = camera;
+    Particle* root = cam ? AsParticle(cam->GetScene()) : nullptr;
+    if (root == nullptr) return;
+    PlaneList planes;
+    cam->GetClippingPlanes(a.x, a.y, b.x, b.y, planes);
+    ParticlePtrList found;
+    root->GetAllWithin(planes, found);
+    for (auto i = found.First(); i != found.End(); ++i) elements.Add(*i);
+}
+
+// 0x10073d90: each visible viewer gets the layer's visible list and this port through its slot 2, then the
+// base renders the layer itself (which drives this port's Begin/Render/End). The retail walk reads the first
+// item slot of every chunk before it looks at the count, so an empty chunk still presents its data[0] once
+// (kept; real lists never hold one).
+void __cdecl ViewPort::RenderLayer(SystemResourceViewerList& list)
+{
+    if (IsVisible() && list.head != nullptr) {
+        SystemResourceViewerList::Chunk* const head = list.head;
+        SystemResourceViewerList::Chunk* chunk = head;
+        SystemResourceViewer** item = &chunk->data[0];
+        for (;;) {
+            VCall<void>(*item, 0x08, &visibleList, this);
+            ++item;
+            if (item >= &chunk->data[chunk->count]) {
+                chunk = chunk->next;
+                if (chunk == head) break;
+                item = &chunk->data[0];
+            }
+        }
+    }
+    Layer::RenderLayer(list);
 }
 
 }  // namespace Jet

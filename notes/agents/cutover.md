@@ -59,7 +59,6 @@ Result: all 35 `diff_r3d_*` suites pass. u3 reports 1961 NaN-payload-only differ
 
 | File | Exports | Notes |
 |---|---:|---|
-| `ViewPort.cpp` | 7 | `RenderLayer`, `Begin`, `End`, `Render`, `Update`, `GetElementAt`, `GetAllWithin` |
 | `Bones.cpp` | 8 | `BoneBlender::UpdateBoneModifiers`, `SkeletonModifier::Add/InsertBefore x2/InsertAfter x2/SwitchParticles/AddToBoneBlenders` |
 | `Particle.cpp` | 3 | `TestCollisionGeometry`, `TestCollision`, `SetCell` || `ParticleStructure.cpp` | 3 | `EnumerateAttachmentPoints` x2, `SetCurrentReferencePoint` — both blocked on cross-module dependencies: the enumeration is a `__RTDynamicCast` against the original's RTTI descriptors (0x100c12e0 AttachmentPoint / 0x100c127c Particle) and `SetCurrentReferencePoint` (0x10053a30) needs the scene unit's pose maths and the `ReferencePointList` chunk walk. They become local with a cross-module-RTTI story (or an RTTI-free `IsOfType` equivalence check) and a transcribed pose builder (2026-11-29) |
 | `DebugViewPort.cpp` | 2 | `Update`, `Render` |
@@ -88,6 +87,12 @@ rotating through the three `UpdateViewCone` branches. 20,200 checks, 0 mismatche
 NaN-payload-only differences). `tools/r3d_mutate.py` gained six entries covering the new bodies (clipping edge
 t, near-plane normal, the conjugate, the orbit tangent, the cull frame offset, the draw parameters); 11/11
 killed.
+
+Batch 5 (2026-12-15) removed the seven `ViewPort` forwarders (`RenderLayer`, `Begin`, `End`, `Render`, `Update`,
+`GetElementAt`, `GetAllWithin`): `ViewPort.cpp` resolves nothing from the original any more. The hit tests use
+msvcr80's `__RTDynamicCast` with per-module RTTI descriptors (ours via `typeid`, the original's at image RVA
+0xc1260/0xc127c for its own objects), which is the route the `ParticleStructure` enumeration can follow once
+its `AttachmentPoint` descriptor pair is routed the same way. See MODLOG "Render3DCore_7c U8 cutover batch 5".
 
 ## What is still forwarded (by address or vtable)
 

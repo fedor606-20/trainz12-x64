@@ -46,6 +46,17 @@ using PlaneList = DynamicArray<Plane, 16>;
 using FacilityPtrList = FastDynamicArray<Facility*, 13>;
 using ConstFacilityPtrList = FastDynamicArray<const Facility*, 13>;
 
+// The record of Particle::TestCollision: the hit element at +0x00, the hit position at +0x04 and the closest
+// distance so far at +0x10 (a running bound the caller starts at 100000.0f; see ViewPort::GetElementAt at
+// 0x10073b40). 0x14 bytes, written as one block at the end of the hit (0x1004f710).
+class CollisionResult {
+public:
+    Element* element;  // +0x00
+    Vector3 hit;       // +0x04
+    float distance;    // +0x10
+};
+JET_LAYOUT32(sizeof(CollisionResult) == 0x14);
+
 // Jet::ITree<T>: a node of a linked tree. The original's SDK class has no virtual functions; the six links are
 // read and written directly by the Particle code. Iterator is one node pointer.
 template <class T>

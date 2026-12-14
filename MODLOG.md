@@ -3972,3 +3972,62 @@ check_thunks.py 2500 checked, 0 not ours.
 
 Next in the queue: ViewPort seven (RenderLayer, Begin, End, Render, Update, GetElementAt,
 GetAllWithin), then DebugViewPort::Update/Render, Bones eight.
+
+## Render3DCore_7c U8 cutover batch 5: the seven ViewPort slots are local (2026-12-15)
+
+`ViewPort.cpp` no longer resolves anything from `Render3DCore_7c_orig.dll`. The seven forwarded slots are
+transcriptions of the TS12 assembly:
+
+- `Begin` (0x10073550): guarded by the live `Layer::layerManager` (through `Layer::GetLayerManager`, the
+  shared slot of LayerGroup.cpp), then `RenderingCacheManager::Begin` on the manager embedded at kernel
+  +0x6c, the clipped viewport record at **Display +0x0c..+0x38** (scale +0x0c/+0x10 = extents over the clipped
+  size, origin +0x14/+0x18 = extents minus the clipped origin, the clipped rect +0x1c..+0x28 and the unclipped
+  extents +0x2c..+0x38), `Display::SetViewport` with the window-space rect `{x, target.h - h - y, w, h}`,
+  depth write/test on, `Camera::SetProjected3D`, alpha test on and `DFUNCTION_GREATER (5)` with the viewport's
+  alpha mask reference.
+- `End` (0x100736b0): cache end, depth write/test on, lighting and alpha test off, then the record reset
+  (scale 1, origin 0) and the unclipped extents copied back over the clipped rect.
+- `Update` (0x100737f0): the "ViewPort::Update" trace point, `++traversalNumber`, then the embedded ViewPoint's
+  `RemoveAll` and `Update(camera)`. The float argument is unused in retail.
+- `Render` (0x100738d0): the "ViewPort::Render" trace point, `SetStencilTestMode(false, false)` and
+  `ViewPoint::Render(*this)`.
+- `GetElementAt` (0x10073b40): the near guard is `UCOMISS/LAHF/TEST 0x44/JNP` and returns null for an exactly
+  zero near distance (a NaN is unordered and continues), then the camera's scene is cast `Element -> Particle`
+  and the ray from `Camera::GetRay(point.x, point.y)` goes to `Particle::TestCollision` with a
+  `CollisionResult` initialized to `{null, {0,0,0}, 100000.0f}`.
+- `GetAllWithin` (0x10073c10): `GetClippingPlanes(a.x, a.y, b.x, b.y, planes)`, the root's
+  `GetAllWithin(planes, found)` and every hit appended to the caller's list; the temporary plane and particle
+  lists are freed on the way out.
+- `RenderLayer` (0x10073d90): when the layer is visible, every viewer of the chunk ring gets slot 2 with
+  (visible list, this), then `Layer::RenderLayer` runs the port's own Begin/Render/End. The retail walk reads
+  `data[0]` of every chunk **before** it looks at the count, so an empty chunk still presents its first slot
+  once (kept; real lists never hold one, and the fixture drives both sides through it).
+
+The hit tests call msvcr80's `__RTDynamicCast` (the retail import; vcruntime140's copy is the fallback outside
+the game, and the SxS-loaded CRT is found through a module snapshot like `LegacyPower.h`) with the descriptors
+of the module that built the object: ours via `typeid`, the renamed original's at image RVAs 0xc1260
+(`Element`) / 0xc127c (`Particle`) for its own objects. An object from another module fails both attempts,
+which is what retail does with its own pair.
+
+`CollisionResult` is now declared in `Render3DCoreParticle.h` (0x14 bytes: element +0x00, hit position +0x04,
+running distance bound +0x10) from `Particle::TestCollision` at 0x1004f710.
+
+One real regression of the local `Camera::AlignToTarget` surfaced with the fixture's new inputs: the second
+branch test is x87 `FCOMIP/JBE`, which takes the degenerate `(1,0,0)/(0,1,0)` branch for an unordered length
+too. The body used `LengthFast(right) <= 0.0001f`, which continues into `NormalizeFast` for a NaN length and
+produced garbage where retail builds the default basis. It is now `!(LengthFast(right) > 0.0001f)`.
+
+Tests: `diff_r3d_u8` grew the pipeline fixture (per-side Display with its own viewport record, render state
+block and target; recorded Display state calls at the 0x180/0x184/0x188/0x190/0x194/0x1ac/0x1b4/0x1bc/0x1e4/
+0x1e8/0x1ec/0x1f0 slots; the ViewPoint block and the traversal counter; the viewer walk over a two-chunk ring;
+the hit tests over a real module-built Particle with a 2-unit bounding sphere, plus the per-side plane lists
+and `IsWithin` probes). 500 rounds: **125 000 checks, 0 mismatches** (257 NaN-payload-only). The full
+`tools/r3d_run_tests.ps1` re-run is green (35/35). `tools/r3d_mutate.py` gained eight entries over the new
+bodies and reports **18/18 killed**. The one guard that a mutation cannot kill (the `GetElementAt` near guard)
+needs a particle with geometry or the in-game check: a bare Particle returns no hit through the forwarded
+`Particle::TestCollisionGeometry`, so every outcome is null.
+
+Remaining runtime links are listed in `notes/agents/cutover.md` (the ParticleStructure trio, the U9b
+octree/portal RVAs, the Bones eight, DebugViewPort::Update/Render and the vtable/data lookups).
+
+

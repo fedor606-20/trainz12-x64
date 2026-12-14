@@ -433,10 +433,25 @@ struct DebugLog {
     int lightSetN;
     int stateRestored;
     int unknownCall;
+    // the viewport pipeline slots (cutover batch 5): one record per Display state call and the viewer calls of
+    // RenderLayer
+    struct StateCall {
+        unsigned slot;    // the vtable byte offset
+        int a, b;         // integer arguments (0 where unused)
+        float f[7];       // float arguments
+        Rect rect;        // SetViewport / SetScissor
+    };
+    StateCall stateCalls[32];
+    int stateCallN;
+    int viewerIds[20];
+    unsigned char viewerOk[20];  // both recorded arguments matched the caller's list and port
+    int viewerN;
 };
 
 static DebugLog* g_log;
 static const void* g_expectedView;
+static const void* g_expectedPort;
+static const void* g_expectedList;
 
 static void __cdecl ElSetVisited(void*) { ++g_log->visited; }
 static void __cdecl ElSetLastCulledFrame(void*, unsigned frame)
@@ -486,6 +501,90 @@ static void __cdecl DSetLight(void*, int v)
 }
 static void __cdecl DUnexpected(void*) { ++g_log->unknownCall; }
 
+// the Display setters ViewPort::Begin/End/Render drive (RenderSystem's cached state slots)
+static void StateCall(unsigned slot, int a = 0, int b = 0, const Rect* rect = nullptr)
+{
+    if (g_log->stateCallN >= 32) return;
+    auto& c = g_log->stateCalls[g_log->stateCallN++];
+    c.slot = slot;
+    c.a = a;
+    c.b = b;
+    for (float& f : c.f) f = 0.0f;
+    c.rect = rect ? *rect : Rect{};
+}
+static void __cdecl DStateViewport(void*, const Rect* r) { StateCall(0x190, 0, 0, r); }
+static void __cdecl DStateScissor(void*, const Rect* r) { StateCall(0x194, 0, 0, r); }
+static void __cdecl DStateMask(void*, int key, unsigned long v) { StateCall(0x1ac, key, static_cast<int>(v)); }
+static void __cdecl DStateDepthTest(void*, int v) { StateCall(0x1b4, v); }
+static bool __cdecl DStateStencil(void*, int on, int twoSided)
+{
+    StateCall(0x1bc, on, twoSided);
+    return true;
+}
+static void __cdecl DStateAlphaMode(void*, int v) { StateCall(0x1e4, v); }
+static void __cdecl DStateAlphaFunc(void*, int fn, float ref)
+{
+    StateCall(0x1e8, fn);
+    std::memcpy(&g_log->stateCalls[g_log->stateCallN - 1].f[0], &ref, sizeof ref);
+}
+static void __cdecl DStateProjection(void*, float a, float b, float c, float d, float e, float f)
+{
+    StateCall(0x180);
+    auto& rec = g_log->stateCalls[g_log->stateCallN - 1];
+    rec.f[0] = a;
+    rec.f[1] = b;
+    rec.f[2] = c;
+    rec.f[3] = d;
+    rec.f[4] = e;
+    rec.f[5] = f;
+}
+static void __cdecl DStateTransitionView(void*, float a, float b, float c, float d, float e, float f, float g)
+{
+    StateCall(0x184);
+    auto& rec = g_log->stateCalls[g_log->stateCallN - 1];
+    rec.f[0] = a;
+    rec.f[1] = b;
+    rec.f[2] = c;
+    rec.f[3] = d;
+    rec.f[4] = e;
+    rec.f[5] = f;
+    rec.f[6] = g;
+}
+static void __cdecl DState3DView(void*, float a, float b, float c, float d)
+{
+    StateCall(0x188);
+    auto& rec = g_log->stateCalls[g_log->stateCallN - 1];
+    rec.f[0] = a;
+    rec.f[1] = b;
+    rec.f[2] = c;
+    rec.f[3] = d;
+}
+
+// the viewer of ViewPort::RenderLayer: slot 2 gets (visible list, port); the fake keeps its id in the name slot
+static void __cdecl DViewerCall(void* self, const void* list, const void* port)
+{
+    if (g_log->viewerN >= 20) return;
+    const int id = *reinterpret_cast<const int*>(static_cast<const char*>(self) + 8);
+    g_log->viewerIds[g_log->viewerN] = id;
+    g_log->viewerOk[g_log->viewerN] = (list == g_expectedList && port == g_expectedPort) ? 1 : 0;
+    ++g_log->viewerN;
+}
+static void __cdecl DViewerUnexpected(void*, const void*, const void*) { ++g_log->unknownCall; }
+
+static FARPROC* ViewerTable()
+{
+    static FARPROC t[4];
+    static bool ready = false;
+    if (!ready) {
+        t[0] = nullptr;
+        t[1] = reinterpret_cast<FARPROC>(DViewerUnexpected);
+        t[2] = reinterpret_cast<FARPROC>(DViewerCall);
+        t[3] = reinterpret_cast<FARPROC>(DViewerUnexpected);
+        ready = true;
+    }
+    return t;
+}
+
 static FARPROC* ElementTable()
 {
     static FARPROC t[4];
@@ -510,6 +609,16 @@ static FARPROC* DisplayTable()
         t[0xa8 / 4] = reinterpret_cast<FARPROC>(DGetMode);
         t[0xac / 4] = reinterpret_cast<FARPROC>(DSetMode);
         t[0xe0 / 4] = reinterpret_cast<FARPROC>(DDrawUser);
+        t[0x180 / 4] = reinterpret_cast<FARPROC>(DStateProjection);
+        t[0x184 / 4] = reinterpret_cast<FARPROC>(DStateTransitionView);
+        t[0x188 / 4] = reinterpret_cast<FARPROC>(DState3DView);
+        t[0x190 / 4] = reinterpret_cast<FARPROC>(DStateViewport);
+        t[0x194 / 4] = reinterpret_cast<FARPROC>(DStateScissor);
+        t[0x1ac / 4] = reinterpret_cast<FARPROC>(DStateMask);
+        t[0x1b4 / 4] = reinterpret_cast<FARPROC>(DStateDepthTest);
+        t[0x1bc / 4] = reinterpret_cast<FARPROC>(DStateStencil);
+        t[0x1e4 / 4] = reinterpret_cast<FARPROC>(DStateAlphaMode);
+        t[0x1e8 / 4] = reinterpret_cast<FARPROC>(DStateAlphaFunc);
         t[0x1ec / 4] = reinterpret_cast<FARPROC>(DSetBlend);
         t[0x1f0 / 4] = reinterpret_cast<FARPROC>(DSetLight);
         ready = true;
@@ -671,6 +780,382 @@ static void CompareViewPort(const ViewPortObj* a, const ViewPortObj* b, const Vi
     CheckFloats(reinterpret_cast<const float*>(a->bytes + 0xe0), reinterpret_cast<const float*>(b->bytes + 0xe0), 5, what, round);
 }
 
+struct ViewPortSlotsApi {
+    void(__cdecl* begin)(void*);
+    void(__cdecl* end)(void*);
+    void(__cdecl* update)(void*, float);
+    void(__cdecl* render)(void*);
+    void(__cdecl* renderLayer)(void*, void*);
+    void*(__cdecl* getElementAt)(void*, const Vec2*);
+    void(__cdecl* getAllWithin)(void*, const Vec2*, const Vec2*, void*);
+};
+
+static ViewPortSlotsApi g_slotsApi[2];
+
+static ViewPortSlotsApi LoadViewPortSlots(int side)
+{
+    ViewPortSlotsApi a{};
+    a.begin = Proc<decltype(a.begin)>(side, "?Begin@ViewPort@Jet@@UAAXXZ");
+    a.end = Proc<decltype(a.end)>(side, "?End@ViewPort@Jet@@UAAXXZ");
+    a.update = Proc<decltype(a.update)>(side, "?Update@ViewPort@Jet@@UAAXM@Z");
+    a.render = Proc<decltype(a.render)>(side, "?Render@ViewPort@Jet@@UAAXXZ");
+    a.renderLayer = Proc<decltype(a.renderLayer)>(
+        side, "?RenderLayer@ViewPort@Jet@@UAAXAAV?$FastDynamicArray@PAVSystemResourceViewer@Jet@@$0N@U?$Less@PAV"
+              "SystemResourceViewer@Jet@@PAV12@@2@@2@@Z");
+    a.getElementAt = Proc<decltype(a.getElementAt)>(side, "?GetElementAt@ViewPort@Jet@@UAAPAVElement@2@ABVVector2@2@@Z");
+    a.getAllWithin = Proc<decltype(a.getAllWithin)>(
+        side, "?GetAllWithin@ViewPort@Jet@@UAAXABVVector2@2@0AAV?$FastDynamicArray@PAVElement@Jet@@$0N@U?$Less@PAVEle"
+              "ment@Jet@@PAV12@@2@@2@@Z");
+    return a;
+}
+
+// the ElementPtrList the hit tests fill: the chunk ring of FastDynamicArray<Element*, 13>
+struct OutChunk {
+    OutChunk* next;
+    OutChunk* prev;
+    unsigned int count;
+    void* data[13];
+};
+struct OutList {
+    OutChunk* head;
+};
+
+static void FreeOutList(OutList& list, void (*del)(void*))
+{
+    OutChunk* first = list.head;
+    if (!first) return;
+    OutChunk* at = first->next;
+    while (at != first) {
+        OutChunk* next = at->next;
+        del(at);
+        at = next;
+    }
+    del(first);
+    list.head = nullptr;
+}
+
+// the SystemResourceViewerList RenderLayer walks
+struct ViewerChunk {
+    ViewerChunk* next;
+    ViewerChunk* prev;
+    unsigned int count;
+    void* data[13];
+};
+struct ViewerList {
+    ViewerChunk* head;
+};
+
+static void CompareStateCalls(const DebugLog& a, const DebugLog& b, const char* what, int round)
+{
+    Check(a.stateCallN == b.stateCallN, what, round);
+    const int n = a.stateCallN < b.stateCallN ? a.stateCallN : b.stateCallN;
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        const auto& x = a.stateCalls[i];
+        const auto& y = b.stateCalls[i];
+        if (x.slot != y.slot || x.a != y.a || x.b != y.b ||
+            std::memcmp(x.f, y.f, sizeof x.f) != 0 || std::memcmp(&x.rect, &y.rect, sizeof x.rect) != 0)
+            ok = false;
+    }
+    Check(ok, what, round);
+    // the lighting and blend setters record through their own slots
+    Check(a.lightSetN == b.lightSetN && std::memcmp(a.lightSet, b.lightSet, sizeof a.lightSet) == 0, what, round);
+    Check(a.blendSetN == b.blendSetN && std::memcmp(a.blendSet, b.blendSet, sizeof a.blendSet) == 0, what, round);
+}
+
+// The pipeline slots of one ViewPort per side: Update (trace point + traversal + the ViewPoint rebuild over a
+// recording scene root), Render, End, Begin, RenderLayer (the viewers plus the layer's own Begin/Render/End) and
+// the two hit tests over a real module-built Particle. Each side gets its own Display (viewport record at
+// +0x0c, render state block at +0x54, target at +0x5c) and every call is compared through the recorded Display
+// state calls, the display bytes and the log.
+static void ViewPortSlotsRound(const CameraApi* capi, const ViewPortSlotsApi* api, const void* viewPoint[2],
+                               void* cam[2], void* vp[2], void* kernel, bool awkward, int round)
+{
+    // the fakes below are stack locals: put the shared display back at the end of the round
+    void* const savedDisplay = *reinterpret_cast<void**>(static_cast<char*>(kernel) + 0x7c);
+    alignas(16) unsigned char displayMem[2][0x120];
+    alignas(16) unsigned char stateMem[2][0x150];
+    alignas(16) unsigned char targetMem[2][0x20];
+    alignas(16) unsigned char elementMem[0x40] = {};
+    const int targetW = Pick(1, 2048);
+    const int targetH = Pick(1, 2048);
+    const unsigned frame = static_cast<unsigned>(Pick(0, 1000));
+    // seed the shared state bits so the setters do not all take their early-out path
+    const unsigned char stateBits = static_cast<unsigned char>(Pick(0, 63));
+    const unsigned char stateBits2 = static_cast<unsigned char>(Pick(0, 63));
+    for (int v = 0; v < 2; ++v) {
+        std::memset(displayMem[v], 0, sizeof displayMem[v]);
+        std::memset(stateMem[v], 0, sizeof stateMem[v]);
+        std::memset(targetMem[v], 0, sizeof targetMem[v]);
+        *reinterpret_cast<FARPROC**>(displayMem[v]) = DisplayTable();
+        *reinterpret_cast<void**>(displayMem[v] + 0x54) = stateMem[v];
+        *reinterpret_cast<void**>(displayMem[v] + 0x5c) = targetMem[v];
+        *reinterpret_cast<unsigned*>(displayMem[v] + 0x3c) = frame;
+        *reinterpret_cast<int*>(targetMem[v] + 0x10) = targetW;
+        *reinterpret_cast<int*>(targetMem[v] + 0x14) = targetH;
+        stateMem[v][0xa0] = stateBits;
+        stateMem[v][0xa1] = stateBits2;
+    }
+    *reinterpret_cast<FARPROC**>(elementMem) = ElementTable();
+
+    const float dt = awkward ? Awkward() : FRange(0.0f, 0.1f);
+
+    // Update: one tick of the embedded ViewPoint over a recording scene root
+    DebugLog logs[2] = {};
+    for (int v = 0; v < 2; ++v) {
+        capi[v].setScene(cam[v], elementMem);
+        *reinterpret_cast<void**>(static_cast<char*>(kernel) + 0x7c) = displayMem[v];
+        g_log = &logs[v];
+        g_expectedView = viewPoint[v];
+        g_expectedPort = vp[v];
+        api[v].update(vp[v], dt);
+    }
+    Check(logs[0].visited == 1 && logs[1].visited == 1, "Update SetVisited", round);
+    Check(logs[0].frameCalls == 1 && logs[1].frameCalls == 1, "Update SetLastCulledFrame", round);
+    Check(logs[0].cullCalls == 1 && logs[1].cullCalls == 1, "Update root call", round);
+    Check(logs[0].cullView != nullptr && logs[1].cullView != nullptr, "Update view", round);
+    CheckFloats(logs[0].cullM, logs[1].cullM, 16, "Update matrix", round);
+    Check(logs[0].unknownCall == 0 && logs[1].unknownCall == 0, "Update slots", round);
+    {
+        using GetTraversalFn = unsigned long(__cdecl*)();
+        unsigned long tick[2] = {};
+        for (int v = 0; v < 2; ++v)
+            tick[v] = Proc<GetTraversalFn>(v, "?GetTraversalNumber@ViewPort@Jet@@SAKXZ")();
+        Check(tick[0] == tick[1], "Update traversal number", round);
+    }
+    // the ViewPoint block: the matrix and the window/pixel counters (the six pointers are per object)
+    const unsigned char* va = static_cast<const unsigned char*>(viewPoint[0]);
+    const unsigned char* vb = static_cast<const unsigned char*>(viewPoint[1]);
+    CheckFloats(reinterpret_cast<const float*>(va + 0x1c), reinterpret_cast<const float*>(vb + 0x1c), 0x54 / 4,
+                "Update ViewPoint", round);
+    Check(std::memcmp(va, vb, 4) == 0, "Update ViewPoint kernel", round);
+
+    // Begin: the clipped record, the viewport rect and the projection
+    logs[0] = DebugLog{};
+    logs[1] = DebugLog{};
+    for (int v = 0; v < 2; ++v) {
+        *reinterpret_cast<void**>(static_cast<char*>(kernel) + 0x7c) = displayMem[v];
+        g_log = &logs[v];
+        api[v].begin(vp[v]);
+    }
+    CompareStateCalls(logs[0], logs[1], "Begin state calls", round);
+    Check(logs[0].unknownCall == 0 && logs[1].unknownCall == 0, "Begin slots", round);
+    Check(std::memcmp(displayMem[0] + 0x0c, displayMem[1] + 0x0c, 0x30) == 0, "Begin display record", round);
+    Check(std::memcmp(stateMem[0], stateMem[1], sizeof stateMem[0]) == 0, "Begin state", round);
+    CompareCamera(static_cast<const CameraObj*>(cam[0]), static_cast<const CameraObj*>(cam[1]), "Begin camera", round);
+
+    // Render: the stencil state and the (empty) ViewPoint draw
+    logs[0] = DebugLog{};
+    logs[1] = DebugLog{};
+    for (int v = 0; v < 2; ++v) {
+        *reinterpret_cast<void**>(static_cast<char*>(kernel) + 0x7c) = displayMem[v];
+        g_log = &logs[v];
+        api[v].render(vp[v]);
+    }
+    CompareStateCalls(logs[0], logs[1], "Render state calls", round);
+    Check(logs[0].unknownCall == 0 && logs[1].unknownCall == 0, "Render slots", round);
+    Check(std::memcmp(stateMem[0], stateMem[1], sizeof stateMem[0]) == 0, "Render state", round);
+
+    // End: the cache end plus the depth/lighting/alpha defaults and the extents over the record
+    logs[0] = DebugLog{};
+    logs[1] = DebugLog{};
+    for (int v = 0; v < 2; ++v) {
+        *reinterpret_cast<void**>(static_cast<char*>(kernel) + 0x7c) = displayMem[v];
+        g_log = &logs[v];
+        api[v].end(vp[v]);
+    }
+    CompareStateCalls(logs[0], logs[1], "End state calls", round);
+    Check(logs[0].unknownCall == 0 && logs[1].unknownCall == 0, "End slots", round);
+    Check(std::memcmp(displayMem[0] + 0x0c, displayMem[1] + 0x0c, 0x30) == 0, "End display record", round);
+    Check(std::memcmp(stateMem[0], stateMem[1], sizeof stateMem[0]) == 0, "End state", round);
+
+    // RenderLayer: the viewer walk plus the layer's own Begin/Render/End
+    {
+        alignas(16) static unsigned char viewerMem[2][20][0x10];
+        alignas(16) unsigned char chunkMem[2][2][sizeof(ViewerChunk) + 2 * sizeof(void*)];
+        ViewerList list[2];
+        const int visible = Pick(0, 1);
+        const int n0 = Pick(1, 13);
+        const int n1 = Pick(0, 13);
+        for (int v = 0; v < 2; ++v) {
+            for (int i = 0; i < 20; ++i) {
+                std::memset(viewerMem[v][i], 0, sizeof viewerMem[v][i]);
+                *reinterpret_cast<FARPROC**>(viewerMem[v][i]) = ViewerTable();
+                *reinterpret_cast<int*>(viewerMem[v][i] + 8) = i;
+            }
+            std::memset(chunkMem[v], 0, sizeof chunkMem[v]);
+            auto* c0 = reinterpret_cast<ViewerChunk*>(chunkMem[v][0]);
+            auto* c1 = reinterpret_cast<ViewerChunk*>(chunkMem[v][1]);
+            c0->next = c1;
+            c0->prev = c1;
+            c1->next = c0;
+            c1->prev = c0;
+            c0->count = static_cast<unsigned>(n0);
+            for (int i = 0; i < n0; ++i) c0->data[i] = viewerMem[v][i];
+            c1->count = static_cast<unsigned>(n1);
+            for (int i = 0; i < n1; ++i) c1->data[i] = viewerMem[v][(13 + i) % 20];
+            // the retail walk presents data[0] of every chunk before it reads the count, so an empty chunk
+            // still needs a viewer in its first slot
+            if (n1 == 0) c1->data[0] = viewerMem[v][13];
+            list[v].head = c0;
+        }
+        logs[0] = DebugLog{};
+        logs[1] = DebugLog{};
+        for (int v = 0; v < 2; ++v) {
+            *reinterpret_cast<void**>(static_cast<char*>(kernel) + 0x7c) = displayMem[v];
+            // Layer::SetVisible through the shared RenderSystem (bit 0 of the layer's flags)
+            using SetVisibleFn = void(__cdecl*)(void*, bool);
+            static SetVisibleFn setVisible =
+                reinterpret_cast<SetVisibleFn>(GetProcAddress(renderSystem, "?SetVisible@Layer@Jet@@QAAX_N@Z"));
+            setVisible(vp[v], visible != 0);
+            g_log = &logs[v];
+            g_expectedList = static_cast<const unsigned char*>(vp[v]) + 0x78;
+            g_expectedPort = vp[v];
+            api[v].renderLayer(vp[v], &list[v]);
+        }
+        Check(logs[0].viewerN == logs[1].viewerN, "RenderLayer viewer count", round);
+        Check((logs[0].viewerN > 0) == (visible != 0), "RenderLayer viewers ran", round);
+        bool viewersOk = true;
+        for (int i = 0; i < logs[0].viewerN && i < logs[1].viewerN; ++i)
+            if (logs[0].viewerIds[i] != logs[1].viewerIds[i] || logs[0].viewerOk[i] != 1 || logs[1].viewerOk[i] != 1)
+                viewersOk = false;
+        Check(viewersOk, "RenderLayer viewer calls", round);
+        Check(logs[0].unknownCall == 0 && logs[1].unknownCall == 0, "RenderLayer slots", round);
+        CompareStateCalls(logs[0], logs[1], "RenderLayer state calls", round);
+        Check(std::memcmp(stateMem[0], stateMem[1], sizeof stateMem[0]) == 0, "RenderLayer state", round);
+    }
+
+    // the hit tests over a real Particle of each module
+    {
+        struct ParticleApi {
+            void(__thiscall* ctor)(void*);
+            void(__thiscall* drop)(void*);
+        };
+        alignas(16) unsigned char particleMem[2][0x130];
+        ParticleApi papi[2];
+        for (int v = 0; v < 2; ++v) {
+            papi[v].ctor = reinterpret_cast<void(__thiscall*)(void*)>(GetProcAddress(mod[v], "??0Particle@Jet@@QAE@XZ"));
+            papi[v].drop = reinterpret_cast<void(__thiscall*)(void*)>(GetProcAddress(mod[v], "??1Particle@Jet@@UAE@XZ"));
+            if (!papi[v].ctor || !papi[v].drop) {
+                std::printf("missing Particle constructor\n");
+                std::exit(2);
+            }
+            std::memset(particleMem[v], 0xcd, sizeof particleMem[v]);
+            papi[v].ctor(particleMem[v]);
+            // a 2-unit bounding sphere at the origin so a ray through the screen centre hits it; the dirty
+            // flags stay clear so the volume is not recalculated over these fields
+            unsigned char* volume = particleMem[v] + 0x50;
+            *reinterpret_cast<unsigned*>(volume + 4) = 0;
+            *reinterpret_cast<float*>(volume + 0x18) = 2.0f;
+            *reinterpret_cast<float*>(volume + 0x1c) = 0.0f;
+            *reinterpret_cast<float*>(volume + 0x20) = 0.0f;
+            *reinterpret_cast<float*>(volume + 0x24) = 0.0f;
+            capi[v].setScene(cam[v], particleMem[v]);
+        }
+
+        // the retail guard returns null for an exactly zero near distance (a NaN continues)
+        float nearDistance;
+        switch (Pick(0, 4)) {
+        case 0: nearDistance = 0.0f; break;
+        case 1: nearDistance = -0.0f; break;
+        case 2: nearDistance = Bits(0x7fc00000u); break;
+        case 3: nearDistance = Bits(0x7f800000u); break;
+        default: nearDistance = FRange(0.01f, 5.0f);
+        }
+        for (int v = 0; v < 2; ++v) capi[v].setNear(cam[v], nearDistance);
+
+        const Vec2 point{awkward ? Awkward() : FRange(0.0f, 1.0f), awkward ? Awkward() : FRange(0.0f, 1.0f)};
+        void* hit[2] = {};
+        for (int v = 0; v < 2; ++v) hit[v] = api[v].getElementAt(vp[v], &point);
+        Check((hit[0] != nullptr) == (hit[1] != nullptr), "GetElementAt hit", round);
+        Check((hit[0] == particleMem[0]) == (hit[1] == particleMem[1]), "GetElementAt element", round);
+        // the retail near guard returns null for an exactly zero near distance
+        Check(nearDistance != 0.0f || (hit[0] == nullptr && hit[1] == nullptr), "GetElementAt near guard", round);
+
+        const Vec2 a{awkward ? Awkward() : FRange(0.0f, 1.0f), awkward ? Awkward() : FRange(0.0f, 1.0f)};
+        const Vec2 b{awkward ? Awkward() : FRange(0.0f, 1.0f), awkward ? Awkward() : FRange(0.0f, 1.0f)};
+
+        // the plane lists both bodies build from the same corner pair, and the sphere test the hit list uses
+        struct PlaneChunk {
+            PlaneChunk* next;
+            PlaneChunk* prev;
+            unsigned int count;
+            Plane data[16];
+        };
+        struct PlaneListObj {
+            PlaneChunk* head;
+        };
+        using GetPlanesFn = void(__cdecl*)(void*, float, float, float, float, void*);
+        using IsWithinFn = bool(__cdecl*)(const void*, const void*);
+        PlaneListObj planes[2] = {};
+        for (int v = 0; v < 2; ++v) {
+            auto getPlanes = Proc<GetPlanesFn>(
+                v, "?GetClippingPlanes@Camera@Jet@@QBAXMMMMAAV?$DynamicArray@VPlane@Jet@@$0BA@U?$Less@VPlane@Jet@@V12@@2@@2@@Z");
+            getPlanes(cam[v], a.x, a.y, b.x, b.y, &planes[v]);
+        }
+        int planeCount[2] = {0, 0};
+        for (int v = 0; v < 2; ++v) {
+            PlaneChunk* first = planes[v].head;
+            if (first) {
+                PlaneChunk* at = first;
+                do {
+                    planeCount[v] += static_cast<int>(at->count);
+                    at = at->next;
+                } while (at != first);
+            }
+        }
+        Check(planeCount[0] == planeCount[1], "GetAllWithin plane count", round);
+        if (planeCount[0] != planeCount[1])
+            std::printf("GetAllWithin plane counts ours %d orig %d\n", planeCount[0], planeCount[1]);
+        bool within[2] = {false, false};
+        for (int v = 0; v < 2; ++v) {
+            auto isWithin = Proc<IsWithinFn>(
+                v, "?IsWithin@Particle@Jet@@UBA_NABV?$DynamicArray@VPlane@Jet@@$0BA@U?$Less@VPlane@Jet@@V12@@2@@2@@Z");
+            within[v] = isWithin(particleMem[v], &planes[v]);
+        }
+        Check(within[0] == within[1], "GetAllWithin IsWithin", round);
+        if (within[0] != within[1]) std::printf("GetAllWithin IsWithin ours %d orig %d\n", within[0], within[1]);
+
+        OutList out[2];
+        for (int v = 0; v < 2; ++v) {
+            out[v].head = nullptr;
+            api[v].getAllWithin(vp[v], &a, &b, &out[v]);
+        }
+        int count[2] = {0, 0};
+        bool allSelf[2] = {true, true};
+        for (int v = 0; v < 2; ++v) {
+            OutChunk* first = out[v].head;
+            if (first) {
+                OutChunk* at = first;
+                do {
+                    for (unsigned i = 0; i < at->count; ++i) {
+                        ++count[v];
+                        if (at->data[i] != particleMem[v]) allSelf[v] = false;
+                    }
+                    at = at->next;
+                } while (at != first);
+            }
+        }
+        Check(count[0] == count[1], "GetAllWithin count", round);
+        if (count[0] != count[1])
+            std::printf("GetAllWithin counts ours %d orig %d (near %g points (%g %g) (%g %g))\n", count[0], count[1],
+                        nearDistance, a.x, a.y, b.x, b.y);
+        Check(allSelf[0] && allSelf[1], "GetAllWithin elements", round);
+        using AllocDelete = void(__cdecl*)(void*);
+        static AllocDelete allocDelete =
+            reinterpret_cast<AllocDelete>(GetProcAddress(GetModuleHandleA("KernelStandard_7c.dll"),
+                                                         "?Delete@Alloc@Jet@@SAXPAX@Z"));
+        for (int v = 0; v < 2; ++v) {
+            FreeOutList(*reinterpret_cast<OutList*>(&planes[v]), allocDelete);
+            FreeOutList(out[v], allocDelete);
+            capi[v].setScene(cam[v], nullptr);
+            papi[v].drop(particleMem[v]);
+        }
+    }
+
+    *reinterpret_cast<void**>(static_cast<char*>(kernel) + 0x7c) = savedDisplay;
+}
+
 static void ViewPortRound(const CameraApi* capi, const ViewPortApi* api, const DebugViewPortApi* dapi, void* group,
                           bool awkward, int round)
 {
@@ -823,6 +1308,13 @@ static void ViewPortRound(const CameraApi* capi, const ViewPortApi* api, const D
     // would in the original.
     for (int v = 0; v < 2; ++v) dapi[v].drop(&dvp[v][0].bytes);
 
+    {
+        const void* viewPoints[2] = {vp[0][1].bytes + 0x84, vp[1][1].bytes + 0x84};
+        void* cams[2] = {cam[0].bytes, cam[1].bytes};
+        void* ports[2] = {vp[0][1].bytes, vp[1][1].bytes};
+        ViewPortSlotsRound(capi, g_slotsApi, viewPoints, cams, ports, g_fakeKernel, awkward, round);
+    }
+
     for (int v = 0; v < 2; ++v) {
         api[v].clear(&vp[v][0].bytes);
         api[v].drop(&vp[v][3].bytes);
@@ -833,8 +1325,24 @@ static void ViewPortRound(const CameraApi* capi, const ViewPortApi* api, const D
     }
 }
 
+static LONG WINAPI CrashDump(EXCEPTION_POINTERS* info)
+{
+    void* addr = info->ExceptionRecord->ExceptionAddress;
+    HMODULE mod = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<const char*>(addr), &mod);
+    char path[MAX_PATH] = {};
+    if (mod) GetModuleFileNameA(mod, path, MAX_PATH);
+    std::printf("CRASH code %08lx addr %p in %s + 0x%x (esi %p eax %p ebx %p)\n", info->ExceptionRecord->ExceptionCode,
+                addr, path, mod ? static_cast<unsigned>(static_cast<const char*>(addr) - reinterpret_cast<const char*>(mod)) : 0,
+                reinterpret_cast<void*>(info->ContextRecord->Esi), reinterpret_cast<void*>(info->ContextRecord->Eax),
+                reinterpret_cast<void*>(info->ContextRecord->Ebx));
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int main(int argc, char** argv)
 {
+    AddVectoredExceptionHandler(1, CrashDump);
     if (argc < 2) {
         std::printf("usage: diff_r3d_u8 <bin dir> [rounds]\n");
         return 2;
@@ -902,6 +1410,17 @@ int main(int argc, char** argv)
     CameraApi api[2] = {LoadCamera(0), LoadCamera(1)};
     ViewPortApi vpApi[2] = {LoadViewPort(0), LoadViewPort(1)};
     DebugViewPortApi dvpApi[2] = {LoadDebugViewPort(0), LoadDebugViewPort(1)};
+    g_slotsApi[0] = LoadViewPortSlots(0);
+    g_slotsApi[1] = LoadViewPortSlots(1);
+    // the fake kernel embeds the render cache manager at +0x6c; ViewPort::Begin/End drive it
+    using CacheManagerCtor = void(__thiscall*)(void*);
+    auto cacheManagerCtor = reinterpret_cast<CacheManagerCtor>(
+        GetProcAddress(renderSystem, "??0RenderingCacheManager@Jet@@QAE@XZ"));
+    if (!cacheManagerCtor) {
+        std::printf("missing RenderingCacheManager constructor\n");
+        return 2;
+    }
+    cacheManagerCtor(kernelMemory + 0x6c);
 
     for (int round = 0; round < rounds; ++round) {
         const bool awkward = (round % 7) == 0;

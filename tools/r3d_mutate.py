@@ -106,6 +106,59 @@ CATALOG = [
         'renderdebug-draw',
         ['diff_r3d_u8'],
     ),
+    (
+        'ViewPort.cpp',
+        'record.scaleX = static_cast<float>(extents.w) / static_cast<float>(w);',
+        'record.scaleX = static_cast<float>(extents.w) / static_cast<float>(x1);',
+        'vp-begin-scale',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'ViewPort.cpp',
+        'const Rect viewport{x, target.h - h - y, w, h};',
+        'const Rect viewport{x, target.h - h - y - 1, w, h};',
+        'vp-begin-rect',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'ViewPort.cpp',
+        'record.clipped = record.full;',
+        'record.clipped = Rect{};',
+        'vp-end-record',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'ViewPort.cpp',
+        '++traversalNumber;',
+        'traversalNumber += 2;',
+        'vp-update-traversal',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'ViewPort.cpp',
+        'display->SetStencilTestMode(false, false);',
+        'display->SetStencilTestMode(true, false);',
+        'vp-render-stencil',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'ViewPort.cpp',
+        'VCall<void>(*item, 0x08, &visibleList, this);',
+        'VCall<void>(*item, 0x0c, &visibleList, this);',
+        'vp-renderlayer-slot',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'ViewPort.cpp',
+        'for (auto i = found.First(); i != found.End(); ++i) elements.Add(*i);',
+        'for (auto i = found.First(); i != found.End(); ++i) continue;',
+        'vp-getallwithin-copy',
+        ['diff_r3d_u8'],
+    ),
+    # Not catalogued: the GetElementAt near guard (return null for an exactly zero near distance). The fixture
+    # asserts it, but a bare Particle never returns a hit through the forwarded Particle::TestCollisionGeometry,
+    # so every outcome is null and a mutated guard survives. It needs a particle with geometry or the in-game
+    # driving check.
 ]
 
 
