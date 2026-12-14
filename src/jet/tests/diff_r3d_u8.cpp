@@ -243,6 +243,8 @@ struct CameraApi {
     void(__cdecl* selfRotateQ)(void*, const Quat*);
     void(__cdecl* alignToTarget)(void*, const Vec3*, const Vec3*);
     void(__cdecl* orbit)(void*, const Vec3*, float, float, const Vec3*);
+    void(__cdecl* cull)(void*, void*);
+    void(__cdecl* renderDebug)(void*, void*, void*, void*, unsigned long);
     void(__cdecl* perspective)(void*, Vec3*);
     void(__cdecl* trainzUnPerspective)(void*, float, float, float, Vec3*);
     bool(__cdecl* transform2D)(void*, Vec3*, float);
@@ -311,6 +313,10 @@ static CameraApi LoadCamera(int side)
     a.selfRotateQ = Proc<decltype(a.selfRotateQ)>(side, "?SelfRotate@Camera@Jet@@UAAXABVQuaternion@2@@Z");
     a.alignToTarget = Proc<decltype(a.alignToTarget)>(side, "?AlignToTarget@Camera@Jet@@QAAXABVVector3@2@0@Z");
     a.orbit = Proc<decltype(a.orbit)>(side, "?Orbit@Camera@Jet@@QAAXABVVector3@2@MM0@Z");
+    a.cull = Proc<decltype(a.cull)>(side, "?Cull@Camera@Jet@@UBAXAAVViewPoint@2@@Z");
+    a.renderDebug = Proc<decltype(a.renderDebug)>(side,
+                                                 "?RenderDebug@Camera@Jet@@UBAXPAVDisplay@2@AAVDebugViewPort@2@"
+                                                 "AAVMatrix4@2@K@Z");
     a.perspective = Proc<decltype(a.perspective)>(side, "?Perspective@Camera@Jet@@QBAXAAVVector3@2@@Z");
     a.trainzUnPerspective =
         Proc<decltype(a.trainzUnPerspective)>(side, "?TrainzUnPerspective@Camera@Jet@@QBAXMMMAAVVector3@2@@Z");
@@ -399,6 +405,117 @@ static void CompareCamera(const CameraObj* a, const CameraObj* b, const char* wh
 struct PlaneList {
     void* head;
 };
+
+// ---- recording fakes for Camera::Cull and Camera::RenderDebug ---------------------------------------------------
+// Cull drives the scene root's virtuals (visit mark, frame stamp, traversal) and RenderDebug drives the display's
+// state slots and the frustum line draw. Both are captured here and compared side by side; any call through a
+// slot the originals do not use lands in unknownCall.
+
+struct DebugLog {
+    int visited;
+    int frameCalls;
+    unsigned frame;
+    int cullCalls;
+    const void* cullView;
+    float cullM[16];
+    int visitMarkDelta;
+    int modelViewCalls;
+    float modelView[16];
+    int modeGet;
+    int modeSet[8];
+    int modeSetN;
+    int drawCalls;
+    int drawFormat, drawPrimitive, drawKind, drawCount;
+    unsigned char drawVerts[24 * 16];
+    int blendSet[8];
+    int blendSetN;
+    int lightSet[8];
+    int lightSetN;
+    int stateRestored;
+    int unknownCall;
+};
+
+static DebugLog* g_log;
+static const void* g_expectedView;
+
+static void __cdecl ElSetVisited(void*) { ++g_log->visited; }
+static void __cdecl ElSetLastCulledFrame(void*, unsigned frame)
+{
+    ++g_log->frameCalls;
+    g_log->frame = frame;
+}
+static void __cdecl ElCull(void*, const void* view, const float* m)
+{
+    ++g_log->cullCalls;
+    g_log->cullView = view == g_expectedView ? view : nullptr;
+    std::memcpy(g_log->cullM, m, sizeof g_log->cullM);
+}
+
+static void __cdecl DSetModelView(void*, const float* m)
+{
+    ++g_log->modelViewCalls;
+    std::memcpy(g_log->modelView, m, sizeof g_log->modelView);
+}
+static int __cdecl DGetMode(void*)
+{
+    g_log->modeGet = 1;
+    return 1;
+}
+static void __cdecl DSetMode(void*, int v)
+{
+    // the original pushes the saved bool as a byte-store read back as a dword; only the low byte is meaningful
+    if (g_log->modeSetN < 8) g_log->modeSet[g_log->modeSetN++] = v & 0xff;
+}
+static void __cdecl DDrawUser(void*, int format, int primitive, int kind, const void* verts, int count)
+{
+    ++g_log->drawCalls;
+    g_log->drawFormat = format;
+    g_log->drawPrimitive = primitive;
+    g_log->drawKind = kind;
+    g_log->drawCount = count;
+    if (count == 24) std::memcpy(g_log->drawVerts, verts, sizeof g_log->drawVerts);
+}
+static void __cdecl DSetBlend(void*, int v)
+{
+    // bool argument pushed as a dword with dirty upper bytes
+    if (g_log->blendSetN < 8) g_log->blendSet[g_log->blendSetN++] = v & 0xff;
+}
+static void __cdecl DSetLight(void*, int v)
+{
+    if (g_log->lightSetN < 8) g_log->lightSet[g_log->lightSetN++] = v & 0xff;
+}
+static void __cdecl DUnexpected(void*) { ++g_log->unknownCall; }
+
+static FARPROC* ElementTable()
+{
+    static FARPROC t[4];
+    static bool ready = false;
+    if (!ready) {
+        t[0] = nullptr;
+        t[1] = reinterpret_cast<FARPROC>(ElSetVisited);
+        t[2] = reinterpret_cast<FARPROC>(ElSetLastCulledFrame);
+        t[3] = reinterpret_cast<FARPROC>(ElCull);
+        ready = true;
+    }
+    return t;
+}
+
+static FARPROC* DisplayTable()
+{
+    static FARPROC t[132];
+    static bool ready = false;
+    if (!ready) {
+        for (int i = 0; i < 132; ++i) t[i] = reinterpret_cast<FARPROC>(DUnexpected);
+        t[0x54 / 4] = reinterpret_cast<FARPROC>(DSetModelView);
+        t[0xa8 / 4] = reinterpret_cast<FARPROC>(DGetMode);
+        t[0xac / 4] = reinterpret_cast<FARPROC>(DSetMode);
+        t[0xe0 / 4] = reinterpret_cast<FARPROC>(DDrawUser);
+        t[0x1ec / 4] = reinterpret_cast<FARPROC>(DSetBlend);
+        t[0x1f0 / 4] = reinterpret_cast<FARPROC>(DSetLight);
+        ready = true;
+    }
+    return t;
+}
 
 
 struct ViewPortApi {
@@ -969,6 +1086,110 @@ int main(int argc, char** argv)
                         static_cast<int>(4 * sizeof(Plane) / sizeof(float)), "GetClippingPlanes", round);
         } else {
             Check(la.head != nullptr && lb.head != nullptr, "GetClippingPlanes allocated", round);
+        }
+
+        // Camera::Cull and Camera::RenderDebug over the same camera: the projection mode rotates through the
+        // three UpdateViewCone branches and the view cone is rebuilt before RenderDebug reads it.
+        if ((round % 3) == 0)
+            for (int v = 0; v < 2; ++v) api[v].setOrthographic(&cams[v][0].bytes, f1, f2);
+        if ((round % 3) == 1)
+            for (int v = 0; v < 2; ++v) api[v].setPerspective(&cams[v][0].bytes, f1, f2);
+        for (int v = 0; v < 2; ++v) api[v].resetViewCone(&cams[v][0].bytes);
+
+        // Cull: the visit mark, the root element's virtual calls and the view transform it receives
+        {
+            static unsigned int* currentVisited =
+                reinterpret_cast<unsigned int*>(GetProcAddress(renderSystem, "?currentVisited@Element@Jet@@0IA"));
+            // one scene root shared by both cameras: the camera bytes compare the scene pointer
+            alignas(16) unsigned char elementMem[0x40] = {};
+            alignas(16) unsigned char kernelMem[2][0x90] = {};
+            alignas(16) unsigned char displayMem2[2][0x100] = {};
+            alignas(16) unsigned char viewMem[2][0x70] = {};
+            alignas(16) unsigned char portalMem[2][0x140] = {};
+            const int portalStyle = Pick(0, 2);  // 0 = no portal, 1 = unstencilled, 2 = stencilled
+            const unsigned frame = static_cast<unsigned>(Pick(0, 1000));
+            DebugLog logs[2] = {};
+            *reinterpret_cast<FARPROC**>(elementMem) = ElementTable();
+            for (int v = 0; v < 2; ++v) {
+                *reinterpret_cast<unsigned*>(displayMem2[v] + 0x3c) = frame;
+                *reinterpret_cast<void**>(kernelMem[v] + 0x7c) = displayMem2[v];
+                std::memset(viewMem[v], 0, sizeof viewMem[v]);
+                *reinterpret_cast<void**>(viewMem[v]) = kernelMem[v];
+                if (portalStyle != 0) {
+                    std::memset(portalMem[v], 0, sizeof portalMem[v]);
+                    portalMem[v][0x130] = (portalStyle == 2) ? 1 : 0;
+                    *reinterpret_cast<void**>(viewMem[v] + 0x14) = portalMem[v];
+                }
+                api[v].setScene(&cams[v][0].bytes, elementMem);
+            }
+            for (int v = 0; v < 2; ++v) {
+                g_log = &logs[v];
+                g_expectedView = viewMem[v];
+                const unsigned before = currentVisited ? *currentVisited : 0;
+                api[v].cull(&cams[v][0].bytes, viewMem[v]);
+                logs[v].visitMarkDelta = currentVisited ? static_cast<int>(*currentVisited - before) : 0;
+            }
+            Check(logs[0].visited == 1 && logs[1].visited == 1, "Cull SetVisited", round);
+            Check(logs[0].frameCalls == 1 && logs[1].frameCalls == 1, "Cull SetLastCulledFrame", round);
+            Check(logs[0].frame == frame && logs[1].frame == frame, "Cull frame", round);
+            Check(logs[0].cullCalls == 1 && logs[1].cullCalls == 1, "Cull root call", round);
+            Check(logs[0].cullView != nullptr && logs[1].cullView != nullptr, "Cull view", round);
+            CheckFloats(logs[0].cullM, logs[1].cullM, 16, "Cull matrix", round);
+            const int expectedMark = (portalStyle == 0 || portalStyle == 2) ? 1 : 0;
+            Check(logs[0].visitMarkDelta == expectedMark && logs[1].visitMarkDelta == expectedMark, "Cull visit mark",
+                  round);
+            Check(logs[0].unknownCall == 0 && logs[1].unknownCall == 0, "Cull element slots", round);
+            CompareCamera(&cams[0][0], &cams[1][0], "Cull", round);
+        }
+
+        // RenderDebug: the twelve frustum lines through the display's state save/restore
+        {
+            alignas(16) unsigned char displayMem2[2][0x100] = {};
+            alignas(16) unsigned char stateMem[2][0x100] = {};
+            alignas(16) unsigned char srcPort[2][0x28] = {};
+            alignas(16) unsigned char dbgPort[2][0xfc] = {};
+            Mat4 dm{};
+            for (float& f : dm.m) f = awkward ? Awkward() : FRange(-2.0f, 2.0f);
+            Mat4 dmA = dm, dmB = dm;
+            const unsigned char stateBits = static_cast<unsigned char>(Pick(0, 7) | (Pick(0, 1) << 2));
+            DebugLog logs[2] = {};
+            for (int v = 0; v < 2; ++v) {
+                std::memset(displayMem2[v], 0, sizeof displayMem2[v]);
+                std::memset(stateMem[v], 0, sizeof stateMem[v]);
+                *reinterpret_cast<FARPROC**>(displayMem2[v]) = DisplayTable();
+                *reinterpret_cast<void**>(displayMem2[v] + 0x54) = stateMem[v];
+                stateMem[v][0xa1] = stateBits;
+                std::memset(srcPort[v], 0, sizeof srcPort[v]);
+                std::memset(dbgPort[v], 0, sizeof dbgPort[v]);
+                *reinterpret_cast<void**>(srcPort[v] + 0x20) = &cams[v][0].bytes;
+                *reinterpret_cast<void**>(dbgPort[v] + 0xf4) = srcPort[v];
+            }
+            for (int v = 0; v < 2; ++v) {
+                g_log = &logs[v];
+                api[v].renderDebug(&cams[v][0].bytes, displayMem2[v], dbgPort[v], v ? &dmB : &dmA, 0);
+                logs[v].stateRestored = stateMem[v][0xa1] == stateBits ? 1 : 0;
+            }
+            Check(logs[0].modeGet == 1 && logs[1].modeGet == 1, "RenderDebug mode getter", round);
+            Check(logs[0].modelViewCalls == 1 && logs[1].modelViewCalls == 1, "RenderDebug matrix call", round);
+            CheckFloats(logs[0].modelView, logs[1].modelView, 16, "RenderDebug matrix", round);
+            Check(logs[0].drawCalls == 1 && logs[1].drawCalls == 1, "RenderDebug draw", round);
+            Check(logs[0].drawFormat == logs[1].drawFormat && logs[0].drawPrimitive == logs[1].drawPrimitive &&
+                      logs[0].drawKind == logs[1].drawKind && logs[0].drawCount == logs[1].drawCount,
+                  "RenderDebug draw params", round);
+            CheckFloats(reinterpret_cast<const float*>(logs[0].drawVerts),
+                        reinterpret_cast<const float*>(logs[1].drawVerts), 24 * 4, "RenderDebug vertices", round);
+            Check(logs[0].modeSetN == logs[1].modeSetN &&
+                      std::memcmp(logs[0].modeSet, logs[1].modeSet, sizeof logs[0].modeSet) == 0,
+                  "RenderDebug mode sets", round);
+            Check(logs[0].blendSetN == logs[1].blendSetN &&
+                      std::memcmp(logs[0].blendSet, logs[1].blendSet, sizeof logs[0].blendSet) == 0,
+                  "RenderDebug blend sets", round);
+            Check(logs[0].lightSetN == logs[1].lightSetN &&
+                      std::memcmp(logs[0].lightSet, logs[1].lightSet, sizeof logs[0].lightSet) == 0,
+                  "RenderDebug light sets", round);
+            Check(logs[0].stateRestored && logs[1].stateRestored, "RenderDebug state restored", round);
+            Check(logs[0].unknownCall == 0 && logs[1].unknownCall == 0, "RenderDebug display slots", round);
+            CompareCamera(&cams[0][0], &cams[1][0], "RenderDebug", round);
         }
 
         // target alignment, orbit, rotation

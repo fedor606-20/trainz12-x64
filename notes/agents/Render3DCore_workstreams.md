@@ -70,7 +70,7 @@ forwarded export by name is allowed, but do not copy another stream's implementa
 | Stream | Classes | Exports | Material / status |
 |---|---|---:|---|
 | `u3_bounds` | `ParticleBoundingVolume`, `ParticleAxisAlignedBoundingBox`, `ParticleBoundingSphere`, `ParticleOrientedBoundingBox`, `ParticleVisibleBoundingBox` | 101 | done: 89 local, 12 forwarded |
-| `u8_camera` | `Camera`, `ViewPort`, `DebugViewPort` | 159 | done: 138 local, 18 forwarded |
+| `u8_camera` | `Camera`, `ViewPort`, `DebugViewPort` | 159 | done: 144 local, 12 forwarded (Camera six local 2026-12-15) |
 | `u10_primitives` | `RenderPrimitive`, `Render2DPrimitive`, `Render3DPrimitive`, `RenderBox`, `RenderSphere`, `RenderPlane`, `RenderLines`, `RenderTube`, ... | 230 | done: 168 local, 62 forwarded |
 | `u7_lights` | `Light`, `AmbientLight`, `OmniLight`, `ParallelLight`, `SpotLight`, `CubeMapLight` | 95 | done: 90 local, 5 forwarded |
 | `u9b_scene` | `AttachmentPoint/Observer`, `Cell`, `Portal` families, `Mirror`, `ReferencePoint`, `Location`, `Corona`, `Function`, bone/skeleton modifiers | 209 | done: 118 local, 91 forwarded |

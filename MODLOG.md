@@ -3923,3 +3923,52 @@ and `diff_rs_u6c2` 200 rounds each green. `check_exports.py --forbid-dll RenderS
 regression): `diff_rs_u6c` dies in the DisplayTexture format-table path ("entry -6905400", then a fault) and
 `diff_rs_u6d` reports one shared-texture cache flag per scenario ("cacheA 0" vs "cacheA 1"). Both are U16
 stand-alone fallbacks and remain open. A menu check of this build is still pending.
+
+## Render3DCore_7c U8 batch 4: the six remaining Camera bodies are local (2026-12-15)
+
+Camera.cpp no longer resolves anything from Render3DCore_7c_orig.dll. The six remaining OrigProc thunks
+are transcriptions of the TS12 assembly:
+
+- GetClippingPlanes (0x100146c0) refreshes the cached orientation from the quaternion, then adds one plane
+  per clip rectangle edge: the near-rect point at that edge and the scaled up/right vectors cross into the
+  normal (cross(P,U) and cross(U,P) for the x edges, cross(P,R) and cross(R,P) for the y edges), normalised in
+  place with the 0x10008b50 helper and appended through DynamicArray::Add. The plane distances keep each
+  site's own operand order (px*nx on two edges, 
+x*px on the other two) because SSE NaN payloads come from
+  the first operand.
+- Cull (0x10014e70) bumps Element::currentVisited when the view is a root or a stencil portal
+  (Portal::GetEnableGlobalStencil), then drives the scene root's SetVisited/SetLastCulledFrame (frame from
+  the kernel's display +0x3c)/Cull(view, cachedViewTransform) virtuals, refreshing the cached view transform
+  in between when its dirty flag is set.
+- Orbit (0x10015540) rebuilds the orientation, normalises the up row and the right row with z dropped, turns
+  the target offset by the tangent (up * deltaPitch + right * deltaYaw) scaled by 5% of the offset length,
+  keeps the distance, calls the virtual SetPosition and finishes with AlignToTarget.
+- UpdateViewCone (0x10016040) writes the near and far planes always and the four side planes per projection
+  mode: cross products through the camera position for perspective/transition (the four sign patterns of the
+  decompiled block kept verbatim), the plain +/-right, +/-up planes through the two orthographic corners (the
+  corners keep the original's o[i] * 0.0 terms, so inf/NaN inputs still turn them into NaNs).
+- UpdateGlobalViewTransform (0x10016d70) calls the bounding volume's global orientation/position recalcs when
+  the volume flags say so, feeds the conjugated global orientation to the 0x1001af00 quaternion-to-matrix
+  helper (the Particle.cpp U9 twin, copied locally) and adds the negated global position through the matrix
+  into the +0x30 row.
+- RenderDebug (0x1001a460) computes the eight frustum corners as Plane::Intersect pairs (the four side-plane
+  pairs give the lines, near and far give the points), fills a 24-vertex line buffer (four side edges, then the
+  near and far quads) and draws it through Display::DrawUser(3, 1, 0xc, v, 24), saving and restoring the
+  display's alpha blend/mode/lighting around the draw exactly as the original does (the mode bits come from the
+  render state block +0xa1).
+
+ResetViewCone, GetClippingPlanes and Orbit now share one RebuildOrientation transcription of the
+quaternion rebuild (the same expression order the three bodies use).
+
+diff_r3d_u8 grew fixtures for Cull and RenderDebug, which had none: the scene root is a recording Element
+fake, the display a recording fake with slots 0x54/0xa8/0xac/0xe0/0x1ec/0x1f0, and every virtual call, draw
+parameter, vertex, state-block bit and the visit-mark delta is compared (the dirty byte-store bools the original
+pushes are masked to their low byte). The projection mode rotates through perspective/transition/orthographic so
+all three UpdateViewCone branches run. 20,200 checks, 0 mismatches over 500 rounds (234 NaN-payload-only
+differences, accepted). 	ools/r3d_mutate.py gained six catalog entries over the new bodies (clipping edge t,
+near-plane normal, the conjugate, the orbit tangent, the cull frame offset, the draw parameters) and reports
+11/11 killed. Full 	ools/r3d_run_tests.ps1 is green (35/35), check_exports.py 2500/2500 and
+check_thunks.py 2500 checked, 0 not ours.
+
+Next in the queue: ViewPort seven (RenderLayer, Begin, End, Render, Update, GetElementAt,
+GetAllWithin), then DebugViewPort::Update/Render, Bones eight.

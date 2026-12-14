@@ -59,8 +59,7 @@ Result: all 35 `diff_r3d_*` suites pass. u3 reports 1961 NaN-payload-only differ
 
 | File | Exports | Notes |
 |---|---:|---|
-| `Camera.cpp` | 6 | `GetClippingPlanes`, `Cull`, `Orbit`, `UpdateViewCone`, `UpdateGlobalViewTransform`, `RenderDebug` |
-| `ViewPort.cpp` | 8 | `RenderLayer`, `Begin`, `End`, `Render`, `Update`, `GetElementAt`, `GetAllWithin` |
+| `ViewPort.cpp` | 7 | `RenderLayer`, `Begin`, `End`, `Render`, `Update`, `GetElementAt`, `GetAllWithin` |
 | `Bones.cpp` | 8 | `BoneBlender::UpdateBoneModifiers`, `SkeletonModifier::Add/InsertBefore x2/InsertAfter x2/SwitchParticles/AddToBoneBlenders` |
 | `Particle.cpp` | 3 | `TestCollisionGeometry`, `TestCollision`, `SetCell` || `ParticleStructure.cpp` | 3 | `EnumerateAttachmentPoints` x2, `SetCurrentReferencePoint` — both blocked on cross-module dependencies: the enumeration is a `__RTDynamicCast` against the original's RTTI descriptors (0x100c12e0 AttachmentPoint / 0x100c127c Particle) and `SetCurrentReferencePoint` (0x10053a30) needs the scene unit's pose maths and the `ReferencePointList` chunk walk. They become local with a cross-module-RTTI story (or an RTTI-free `IsOfType` equivalence check) and a transcribed pose builder (2026-11-29) |
 | `DebugViewPort.cpp` | 2 | `Update`, `Render` |
@@ -73,6 +72,22 @@ of 0x10008250 / 0x100426c0 / 0x1004d9e0 / 0x10070800 in `Light.cpp` and `PointLi
 +0x180/+0x1a8 lighting-begin caches, the 0x10008c10 3x3 product helper, the LUT-seeded x87 square root and
 msvcr80's `_CIpow` (through `RenderSystem_7c/LegacyPower.h`). `diff_r3d_u7` exercises them: 80,000 checks,
 0 mismatches over 500 rounds.
+
+Batch 4 (2026-12-15) made the remaining six `Camera` entries local (0x100146c0 `GetClippingPlanes`, 0x10014e70
+`Cull`, 0x10015540 `Orbit`, 0x10016040 `UpdateViewCone`, 0x10016d70 `UpdateGlobalViewTransform`, 0x1001a460
+`RenderDebug`) and `Camera.cpp` resolves nothing from the original any more. `ResetViewCone`, `GetClippingPlanes`
+and `Orbit` share one `RebuildOrientation` transcription of the quaternion rebuild; `UpdateGlobalViewTransform`
+uses a copy of the 0x1001af00 quaternion-to-matrix helper (`Particle.cpp` has the U9 twin) and adds the bounding
+volume's global position to the +0x30 row; `Cull` bumps `Element::currentVisited` on the root path and drives the
+root's `SetVisited`/`SetLastCulledFrame`/`Cull` virtuals; `RenderDebug` builds the twelve frustum lines from
+`Plane::Intersect` pairs (near/four side pairs/far) and draws them through `Display::DrawUser` with the alpha
+blend/mode/lighting save-restore around it (the mode bits come from the render state block +0xa1, as in the
+original). `diff_r3d_u8` grew fixtures for both: the scene root and the display are recording fakes and every
+virtual call, draw parameter, vertex, state bit and the visit-mark delta is compared, with the projection mode
+rotating through the three `UpdateViewCone` branches. 20,200 checks, 0 mismatches over 500 rounds (234
+NaN-payload-only differences). `tools/r3d_mutate.py` gained six entries covering the new bodies (clipping edge
+t, near-plane normal, the conjugate, the orbit tangent, the cull frame offset, the draw parameters); 11/11
+killed.
 
 ## What is still forwarded (by address or vtable)
 
@@ -92,9 +107,9 @@ msvcr80's `_CIpow` (through `RenderSystem_7c/LegacyPower.h`). `diff_r3d_u7` exer
 1. `SplineSegment::GetRatio`: reconcile the one-ulp residual (test `diff_r3d_tails2`) and delete the forward.
 2. `DebugViewPort::Update/Render`, the `ParticleStructure` three methods.
 3. `Particle::TestCollision/TestCollisionGeometry/SetCell` (needs `Ray`/`CollisionResult` internals).
-4. `Camera` six remaining; all are local-file methods and `diff_r3d_u8` already builds the fixtures (Cull needs
-   the ViewPoint/RenderKernel layout, UpdateViewCone/GetClippingPlanes the frustum math).
-5. `ViewPort` eight; `diff_r3d_u8` covers most traversal entry points.
+4. ~~`Camera` six remaining; all are local-file methods and `diff_r3d_u8` already builds the fixtures.~~ Done
+   2026-12-15 (batch 4).
+5. `ViewPort` seven; `diff_r3d_u8` covers most traversal entry points.
 6. `Bones` eight; `diff_r3d_simple_rem`/`u9b2` have the modifier fixtures.
 7. ~~The four `BatchCalculateDiffuse` bodies; `u7` has the fixture.~~ Done 2026-12-03 (batch 3).
 8. `U9b` octree/portal RVAs; the largest remaining piece (private helpers, display state save/restore).

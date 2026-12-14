@@ -8,6 +8,8 @@
 #include <jet/Render3DCoreCamera.h>
 
 #include <jet/Render3DCoreBounds.h>
+#include <jet/Render3DCoreLines.h>
+#include <jet/Render3DCoreScene.h>
 
 #include <windows.h>
 
@@ -172,20 +174,56 @@ void NormalizePlane(Vector3& n, float& d, const Vector3& position)
     d = DotOrdered(n, position);
 }
 
-HMODULE OrigModule()
+// The quaternion -> orientation rebuild every entry point starts from (0x100146c0, 0x10015540, 0x10015ee0).
+void RebuildOrientation(Matrix3& out, const Quaternion& q)
 {
-    static HMODULE module = [] {
-        HMODULE m = GetModuleHandleA("Render3DCore_7c_orig.dll");
-        return m ? m : LoadLibraryA("Render3DCore_7c_orig.dll");
-    }();
-    return module;
+    const float x = q.x, y = q.y, z = q.z, qw = q.w;
+    const float z2 = MulSS(z, 2.0f), y2 = MulSS(y, 2.0f);
+    const float xx = MulSS(x, MulSS(x, 2.0f));
+    const float yy = MulSS(y, y2), zz = MulSS(z, z2);
+    const float xy = MulSS(x, y2), xz = MulSS(x, z2);
+    const float yz = MulSS(y, z2);
+    const float wx = MulSS(qw, MulSS(x, 2.0f)), wy = MulSS(qw, y2), wz = MulSS(qw, z2);
+    out.m[0] = SubSS(1.0f, AddSS(zz, yy));
+    out.m[1] = AddSS(wz, xy);
+    out.m[2] = SubSS(xz, wy);
+    out.m[3] = SubSS(xy, wz);
+    out.m[4] = SubSS(1.0f, AddSS(zz, xx));
+    out.m[5] = AddSS(wx, yz);
+    out.m[6] = AddSS(wy, xz);
+    out.m[7] = SubSS(yz, wx);
+    out.m[8] = SubSS(1.0f, AddSS(yy, xx));
 }
 
-template <class F>
-F OrigProc(const char* name)
+// 0x1001af00: the rotation part of a 4x4 matrix from a quaternion, translation row left at 0 (the helper U9's
+// Particle.cpp reconstructed; UpdateGlobalViewTransform adds the position to +0x30 itself).
+void QuaternionToMatrix(float* m, const float* q)
 {
-    HMODULE m = OrigModule();
-    return m ? reinterpret_cast<F>(GetProcAddress(m, name)) : nullptr;
+    const float fVar1 = q[0];
+    const float fVar2 = q[1];
+    const float fVar4 = MulSS(q[2], 2.0f);
+    const float fVar7 = MulSS(fVar2, 2.0f);
+    const float fVar5 = MulSS(MulSS(fVar1, fVar1), 2.0f);
+    const float fVar8 = MulSS(q[2], fVar4);
+    const float fVar3 = q[3];
+    const float fVar6 = MulSS(MulSS(fVar3, fVar1), 2.0f);
+
+    m[0] = SubSS(1.0f, AddSS(fVar8, MulSS(fVar2, fVar7)));
+    m[1] = AddSS(MulSS(fVar3, fVar4), MulSS(fVar1, fVar7));
+    m[4] = SubSS(MulSS(fVar1, fVar7), MulSS(fVar3, fVar4));
+    m[2] = SubSS(MulSS(fVar1, fVar4), MulSS(fVar3, fVar7));
+    m[5] = SubSS(1.0f, AddSS(fVar8, fVar5));
+    m[9] = SubSS(MulSS(fVar2, fVar4), fVar6);
+    m[6] = AddSS(fVar6, MulSS(fVar2, fVar4));
+    m[10] = SubSS(1.0f, AddSS(MulSS(fVar2, fVar7), fVar5));
+    m[8] = AddSS(MulSS(fVar3, fVar7), MulSS(fVar1, fVar4));
+    m[12] = 0.0f;
+    m[13] = 0.0f;
+    m[14] = 0.0f;
+    m[15] = 1.0f;
+    m[3] = 0.0f;
+    m[7] = 0.0f;
+    m[11] = 0.0f;
 }
 
 // The bounding volume is U3's class and every notification below is a local body, so call it directly.
@@ -638,19 +676,107 @@ void __thiscall Camera::SetProjectionData(const Camera& o)
     ResetViewCone();
 }
 
+// 0x100146c0: refresh the cached orientation, then one plane per clip rectangle edge: each contains the camera
+// position, the near-rect point at that edge and the scaled up vector (plane 2, 4 mirror the cross product).
 void __cdecl Camera::GetClippingPlanes(float xL, float yT, float xR, float yB, PlaneList& planes) const
 {
-    using Fn = void(__cdecl*)(const Camera*, float, float, float, float, PlaneList&);
-    static Fn fn =
-        OrigProc<Fn>("?GetClippingPlanes@Camera@Jet@@QBAXMMMMAAV?$DynamicArray@VPlane@Jet@@$0BA@U?$Less@VPlane@Jet@@V12@@2@@2@@Z");
-    if (fn) fn(this, xL, yT, xR, yB, planes);
+    Camera* const self = const_cast<Camera*>(this);
+    RebuildOrientation(self->cachedOrientation, self->OriRef());
+    const float* const o = cachedOrientation.m;
+    const int mode = projectionMode;
+    const float px = PosRef().x, py = PosRef().y, pz = PosRef().z;
+    const float fx = MulSS(Neg(o[6]), close);
+    const float fy = MulSS(Neg(o[7]), close);
+    const float fz = MulSS(Neg(o[8]), close);
+    const float w = ModeWidth(mode, width, width2, transition);
+    const float rx = MulSS(o[0], w), ry = MulSS(o[1], w), rz = MulSS(o[2], w);
+    const float h = ModeHeight(mode, height, height2, transition);
+    const float ux = MulSS(o[3], h), uy = MulSS(o[4], h), uz = MulSS(o[5], h);
+    Vector3 n, c;
+
+    // xL edge: cross(P, U)
+    const float t1 = SubSS(xL, 0.5f);
+    n.x = AddSS(MulSS(rx, t1), fx);
+    n.y = AddSS(fy, MulSS(ry, t1));
+    n.z = AddSS(fz, MulSS(rz, t1));
+    c.x = SubSS(MulSS(n.y, uz), MulSS(n.z, uy));
+    c.y = SubSS(MulSS(n.z, ux), MulSS(uz, n.x));
+    c.z = SubSS(MulSS(uy, n.x), MulSS(n.y, ux));
+    NormalizeFast(c);
+    {
+        Plane p;
+        p.normal = c;
+        p.d = AddSS(AddSS(MulSS(pz, c.z), MulSS(py, c.y)), MulSS(px, c.x));
+        planes.Add(p);
+    }
+
+    // xR edge: cross(U, P)
+    const float t2 = SubSS(xR, 0.5f);
+    n.x = AddSS(MulSS(t2, rx), fx);
+    n.z = AddSS(fz, MulSS(rz, t2));
+    n.y = AddSS(fy, MulSS(ry, t2));
+    c.x = SubSS(MulSS(n.z, uy), MulSS(n.y, uz));
+    c.y = SubSS(MulSS(uz, n.x), MulSS(n.z, ux));
+    c.z = SubSS(MulSS(n.y, ux), MulSS(uy, n.x));
+    NormalizeFast(c);
+    {
+        Plane p;
+        p.normal = c;
+        p.d = AddSS(AddSS(MulSS(pz, c.z), MulSS(py, c.y)), MulSS(c.x, px));
+        planes.Add(p);
+    }
+
+    // yT edge: cross(P, R)
+    const float t3 = SubSS(0.5f, yT);
+    n.x = AddSS(MulSS(t3, ux), fx);
+    n.y = AddSS(fy, MulSS(uy, t3));
+    n.z = AddSS(fz, MulSS(uz, t3));
+    c.x = SubSS(MulSS(n.y, rz), MulSS(n.z, ry));
+    c.y = SubSS(MulSS(n.z, rx), MulSS(rz, n.x));
+    c.z = SubSS(MulSS(ry, n.x), MulSS(n.y, rx));
+    NormalizeFast(c);
+    {
+        Plane p;
+        p.normal = c;
+        p.d = AddSS(AddSS(MulSS(pz, c.z), MulSS(py, c.y)), MulSS(c.x, px));
+        planes.Add(p);
+    }
+
+    // yB edge: cross(R, P)
+    const float t4 = SubSS(0.5f, yB);
+    n.x = AddSS(MulSS(t4, ux), fx);
+    n.z = AddSS(fz, MulSS(uz, t4));
+    n.y = AddSS(fy, MulSS(uy, t4));
+    c.x = SubSS(MulSS(n.z, ry), MulSS(n.y, rz));
+    c.y = SubSS(MulSS(rz, n.x), MulSS(n.z, rx));
+    c.z = SubSS(MulSS(n.y, rx), MulSS(ry, n.x));
+    NormalizeFast(c);
+    {
+        Plane p;
+        p.normal = c;
+        p.d = AddSS(AddSS(MulSS(pz, c.z), MulSS(py, c.y)), MulSS(px, c.x));
+        planes.Add(p);
+    }
 }
 
+// 0x10014e70: the scene traversal entry: bump the visit mark when the view is a root (or a stencil portal), mark
+// and stamp the scene root, refresh the view transform and hand the whole thing to the root element.
 void __cdecl Camera::Cull(ViewPoint& view) const
 {
-    using Fn = void(__cdecl*)(const Camera*, ViewPoint&);
-    static Fn fn = OrigProc<Fn>("?Cull@Camera@Jet@@UBAXAAVViewPoint@2@@Z");
-    if (fn) fn(this, view);
+    Element* const root = scene;
+    if (!root) return;
+    void* const* const v = reinterpret_cast<void* const*>(&view);
+    void* const portal = v[5];  // ViewPoint::portal at +0x14
+    if (!portal ||
+        (*reinterpret_cast<const unsigned char*>(static_cast<const char*>(portal) + 0x130) != 0 &&
+         Portal::GetEnableGlobalStencil()))
+        Element::ResetVisited();
+    root->SetVisited();
+    void* const kernel = v[0];  // ViewPoint::renderKernel at +0x00
+    Display* const display = *reinterpret_cast<Display* const*>(static_cast<const char*>(kernel) + 0x7c);
+    root->SetLastCulledFrame(*reinterpret_cast<const unsigned int*>(reinterpret_cast<const char*>(display) + 0x3c));
+    if (dirtyViewTransform) UpdateCachedViewTransform();
+    root->Cull(view, cachedViewTransform);
 }
 
 void __cdecl Camera::Translate(const Vector3& delta)
@@ -683,11 +809,43 @@ void __cdecl Camera::SelfRotate(const Quaternion& rot)
     ResetViewCone();
 }
 
+// 0x10015540: step around the target: the tangent is the normalised up scaled by deltaPitch plus the normalised
+// right (z dropped) scaled by deltaYaw; the offset to the target turns by the tangent scaled by 5% of its length
+// and the camera keeps its distance (SetPosition, then AlignToTarget picks up the new orientation).
 void __cdecl Camera::Orbit(const Vector3& target, float deltaYaw, float deltaPitch, const Vector3& up)
 {
-    using Fn = void(__cdecl*)(Camera*, const Vector3&, float, float, const Vector3&);
-    static Fn fn = OrigProc<Fn>("?Orbit@Camera@Jet@@QAAXABVVector3@2@MM0@Z");
-    if (fn) fn(this, target, deltaYaw, deltaPitch, up);
+    RebuildOrientation(cachedOrientation, OriRef());
+    const float* const o = cachedOrientation.m;
+    Vector3 u, r;
+    u.x = o[3];
+    u.y = o[4];
+    u.z = o[5];
+    NormalizeFast(u);
+    r.x = o[0];
+    r.y = o[1];
+    r.z = 0.0f;
+    NormalizeFast(r);
+    Vector3 delta;
+    delta.x = SubSS(PosRef().x, target.x);
+    delta.y = SubSS(PosRef().y, target.y);
+    delta.z = SubSS(PosRef().z, target.z);
+    const float len = LengthFast(delta);
+    const float tangentScale = MulSS(len, 0.05f);
+    Vector3 turn;
+    turn.x = AddSS(MulSS(u.x, deltaPitch), MulSS(r.x, deltaYaw));
+    turn.y = AddSS(MulSS(u.y, deltaPitch), MulSS(r.y, deltaYaw));
+    turn.z = AddSS(MulSS(u.z, deltaPitch), MulSS(r.z, deltaYaw));
+    Vector3 v;
+    v.x = AddSS(MulSS(turn.x, tangentScale), SubSS(PosRef().x, target.x));
+    v.y = AddSS(MulSS(turn.y, tangentScale), SubSS(PosRef().y, target.y));
+    v.z = AddSS(MulSS(turn.z, tangentScale), SubSS(PosRef().z, target.z));
+    NormalizeFast(v);
+    Vector3 next;
+    next.x = AddSS(target.x, MulSS(v.x, len));
+    next.y = AddSS(target.y, MulSS(v.y, len));
+    next.z = AddSS(target.z, MulSS(v.z, len));
+    SetPosition(next);
+    AlignToTarget(target, up);
 }
 
 void __cdecl Camera::Perspective(Vector3& v) const
@@ -904,11 +1062,116 @@ void __cdecl Camera::InitInstance(Camera& instance) const
     instance.dirtyViewCone = dirtyViewCone;
 }
 
+// 0x10016040: rebuild the six frustum planes from the cached orientation and the projection extents. The near
+// and far planes always run; the side planes are cross products through the camera position for the perspective
+// modes and the plain +/- right, +/- up planes for the orthographic one (other modes leave the sides alone).
 void __cdecl Camera::UpdateViewCone() const
 {
-    using Fn = void(__cdecl*)(const Camera*);
-    static Fn fn = OrigProc<Fn>("?UpdateViewCone@Camera@Jet@@IBAXXZ");
-    if (fn) fn(this);
+    Camera* const self = const_cast<Camera*>(this);
+    const float* const o = cachedOrientation.m;
+    const float px = PosRef().x, py = PosRef().y, pz = PosRef().z;
+    const int mode = projectionMode;
+    const float nx = Neg(o[6]), ny = Neg(o[7]), nz = Neg(o[8]);
+    // frustum[0]: the near plane through the near rectangle
+    self->frustum[0].normal.x = nx;
+    self->frustum[0].normal.y = ny;
+    self->frustum[0].normal.z = nz;
+    self->frustum[0].d = AddSS(AddSS(MulSS(AddSS(px, MulSS(nx, close)), nx),
+                                     MulSS(AddSS(pz, MulSS(nz, close)), nz)),
+                               MulSS(AddSS(py, MulSS(ny, close)), ny));
+    // frustum[5]: the far plane, the same direction the other way round
+    self->frustum[5].normal.x = Neg(nx);
+    self->frustum[5].normal.y = Neg(ny);
+    self->frustum[5].normal.z = Neg(nz);
+    self->frustum[5].d = AddSS(AddSS(MulSS(Neg(nx), AddSS(MulSS(distant, nx), px)),
+                                     MulSS(Neg(nz), AddSS(MulSS(nz, distant), pz))),
+                               MulSS(Neg(ny), AddSS(MulSS(ny, distant), py)));
+    const float w = ModeWidth(mode, width, width2, transition);
+    const float h = ModeHeight(mode, height, height2, transition);
+    if (mode == 0 || mode == 1) {
+        const float Fx = MulSS(close, nx);
+        const float Fz = MulSS(nz, close);
+        const float hw = MulSS(w, 0.5f);
+        const float hh = MulSS(h, 0.5f);
+        const float Uy = MulSS(o[4], hh);
+        const float Ry = MulSS(o[1], hw);
+        const float Fy = MulSS(ny, close);
+        const float Rz = MulSS(o[2], hw);
+        const float Uz = MulSS(o[5], hh);
+        const float Rx = MulSS(hw, o[0]);
+        const float Ux = MulSS(hh, o[3]);
+        Vector3 n;
+        // frustum[3]: cross(F + U, R)
+        n.x = SubSS(MulSS(AddSS(Fy, Uy), Rz), MulSS(AddSS(Fz, Uz), Ry));
+        n.y = SubSS(MulSS(AddSS(Fz, Uz), Rx), MulSS(Rz, AddSS(Fx, Ux)));
+        n.z = SubSS(MulSS(Ry, AddSS(Fx, Ux)), MulSS(AddSS(Fy, Uy), Rx));
+        NormalizeFast(n);
+        self->frustum[3].normal.x = n.x;
+        self->frustum[3].normal.y = n.y;
+        self->frustum[3].normal.z = n.z;
+        self->frustum[3].d = DotOrdered(n, PosRef());
+        // frustum[4]: cross(F - U, R) with the cross product's x and z negated
+        n.x = SubSS(MulSS(SubSS(Fz, Uz), Ry), MulSS(SubSS(Fy, Uy), Rz));
+        n.y = SubSS(MulSS(Rz, SubSS(Fx, Ux)), MulSS(SubSS(Fz, Uz), Rx));
+        n.z = SubSS(MulSS(SubSS(Fy, Uy), Rx), MulSS(Ry, SubSS(Fx, Ux)));
+        NormalizeFast(n);
+        self->frustum[4].normal.x = n.x;
+        self->frustum[4].normal.y = n.y;
+        self->frustum[4].normal.z = n.z;
+        self->frustum[4].d = DotOrdered(n, PosRef());
+        // frustum[2]: cross(F + R, U) with the cross product's x negated
+        n.x = SubSS(MulSS(AddSS(Fz, Rz), Uy), MulSS(AddSS(Fy, Ry), Uz));
+        n.y = SubSS(MulSS(Uz, AddSS(Fx, Rx)), MulSS(AddSS(Fz, Rz), Ux));
+        n.z = SubSS(MulSS(AddSS(Fy, Ry), Ux), MulSS(Uy, AddSS(Fx, Rx)));
+        NormalizeFast(n);
+        self->frustum[2].normal.x = n.x;
+        self->frustum[2].normal.y = n.y;
+        self->frustum[2].normal.z = n.z;
+        self->frustum[2].d = DotOrdered(n, PosRef());
+        // frustum[1]: cross(F - R, U)
+        n.x = SubSS(MulSS(SubSS(Fy, Ry), Uz), MulSS(SubSS(Fz, Rz), Uy));
+        n.y = SubSS(MulSS(SubSS(Fz, Rz), Ux), MulSS(Uz, SubSS(Fx, Rx)));
+        n.z = SubSS(MulSS(Uy, SubSS(Fx, Rx)), MulSS(SubSS(Fy, Ry), Ux));
+        NormalizeFast(n);
+        self->frustum[1].normal.x = n.x;
+        self->frustum[1].normal.y = n.y;
+        self->frustum[1].normal.z = n.z;
+        self->frustum[1].d = DotOrdered(n, PosRef());
+    } else if (mode == 2) {
+        const float a = MulSS(w, -0.5f), b = MulSS(w, 0.5f);
+        const float c = MulSS(h, -0.5f), e = MulSS(h, 0.5f);
+        const float c1x = AddSS(AddSS(AddSS(MulSS(o[3], e), MulSS(o[6], 0.0f)), MulSS(o[0], a)), px);
+        const float c1y = AddSS(AddSS(MulSS(o[1], a), MulSS(o[4], e)), MulSS(o[7], 0.0f));
+        const float c1z = AddSS(AddSS(MulSS(o[2], a), MulSS(o[5], e)), MulSS(o[8], 0.0f));
+        const float c2x = AddSS(AddSS(AddSS(MulSS(o[3], c), MulSS(o[0], b)), MulSS(o[6], 0.0f)), px);
+        const float c2y = AddSS(AddSS(MulSS(o[1], b), MulSS(o[4], c)), MulSS(o[7], 0.0f));
+        const float c2z = AddSS(AddSS(MulSS(o[2], b), MulSS(o[5], c)), MulSS(o[8], 0.0f));
+        // frustum[3]: -up through the first corner
+        self->frustum[3].normal.x = Neg(o[3]);
+        self->frustum[3].normal.y = Neg(o[4]);
+        self->frustum[3].normal.z = Neg(o[5]);
+        self->frustum[3].d = AddSS(AddSS(MulSS(Neg(o[5]), AddSS(pz, c1z)), MulSS(Neg(o[4]), AddSS(py, c1y))),
+                                   MulSS(Neg(o[3]), c1x));
+        // frustum[4]: +up through the second corner
+        self->frustum[4].normal.x = o[3];
+        self->frustum[4].normal.y = o[4];
+        self->frustum[4].normal.z = o[5];
+        self->frustum[4].d = AddSS(AddSS(MulSS(c2x, o[3]), MulSS(AddSS(pz, c2z), o[5])),
+                                   MulSS(AddSS(py, c2y), o[4]));
+        // frustum[2]: -right through the second corner
+        self->frustum[2].normal.x = Neg(o[0]);
+        self->frustum[2].normal.y = Neg(o[1]);
+        self->frustum[2].normal.z = Neg(o[2]);
+        self->frustum[2].d = AddSS(AddSS(MulSS(Neg(o[2]), AddSS(pz, c2z)), MulSS(Neg(o[1]), AddSS(py, c2y))),
+                                   MulSS(Neg(o[0]), c2x));
+        // frustum[1]: +right through the first corner
+        self->frustum[1].normal.x = o[0];
+        self->frustum[1].normal.y = o[1];
+        self->frustum[1].normal.z = o[2];
+        self->frustum[1].d = AddSS(AddSS(MulSS(c1x, o[0]), MulSS(AddSS(pz, c1z), o[2])),
+                                   MulSS(AddSS(py, c1y), o[1]));
+    }
+    self->dirtyViewCone = 0;
 }
 
 void __cdecl Camera::UpdateCachedViewTransform() const
@@ -941,31 +1204,36 @@ void __cdecl Camera::UpdateCachedViewTransform() const
     self->dirtyViewTransform = 0;
 }
 
+// 0x10016d70: the global view transform is the conjugate of the bounding volume's global orientation as a matrix,
+// with the volume's global position turned into the translation (added into the zeroed +0x30 row).
 void __cdecl Camera::UpdateGlobalViewTransform() const
 {
-    using Fn = void(__cdecl*)(const Camera*);
-    static Fn fn = OrigProc<Fn>("?UpdateGlobalViewTransform@Camera@Jet@@MBAXXZ");
-    if (fn) fn(this);
+    Camera* const self = const_cast<Camera*>(this);
+    void* const bv = BvRef();
+    if ((*reinterpret_cast<const unsigned char*>(static_cast<const char*>(bv) + 4) & 0x20) != 0)
+        BvRecalculateGlobalOrientation(bv);
+    const float* const q = reinterpret_cast<const float*>(static_cast<const char*>(bv) + 0x88);
+    float conj[4];
+    conj[0] = Neg(q[0]);
+    conj[1] = Neg(q[1]);
+    conj[2] = Neg(q[2]);
+    conj[3] = q[3];
+    QuaternionToMatrix(self->globalViewTransform.m, conj);
+    void* const bv2 = BvRef();
+    if ((*reinterpret_cast<const unsigned char*>(static_cast<const char*>(bv2) + 4) & 0x10) != 0)
+        BvRecalculateGlobalPosition(bv2);
+    const float* const p = reinterpret_cast<const float*>(static_cast<const char*>(bv2) + 0x7c);
+    const float nx = Neg(p[0]), ny = Neg(p[1]), nz = Neg(p[2]);
+    Matrix4& m = self->globalViewTransform;
+    m.m[12] = AddSS(AddSS(AddSS(MulSS(m.m[8], nz), MulSS(m.m[4], ny)), MulSS(m.m[0], nx)), m.m[12]);
+    m.m[13] = AddSS(AddSS(AddSS(MulSS(m.m[9], nz), MulSS(m.m[5], ny)), MulSS(m.m[1], nx)), m.m[13]);
+    m.m[14] = AddSS(AddSS(AddSS(MulSS(m.m[10], nz), MulSS(m.m[6], ny)), MulSS(m.m[2], nx)), m.m[14]);
+    self->dirtyGlobalTransform = 0;
 }
 
 void __cdecl Camera::ResetViewCone()
 {
-    const float x = OriRef().x, y = OriRef().y, z = OriRef().z, qw = OriRef().w;
-    const float z2 = MulSS(z, 2.0f), y2 = MulSS(y, 2.0f);
-    const float xx = MulSS(x, MulSS(x, 2.0f));
-    const float yy = MulSS(y, y2), zz = MulSS(z, z2);
-    const float xy = MulSS(x, y2), xz = MulSS(x, z2);
-    const float yz = MulSS(y, z2);
-    const float wx = MulSS(qw, MulSS(x, 2.0f)), wy = MulSS(qw, y2), wz = MulSS(qw, z2);
-    cachedOrientation.m[0] = SubSS(1.0f, AddSS(zz, yy));
-    cachedOrientation.m[1] = AddSS(wz, xy);
-    cachedOrientation.m[2] = SubSS(xz, wy);
-    cachedOrientation.m[3] = SubSS(xy, wz);
-    cachedOrientation.m[4] = SubSS(1.0f, AddSS(zz, xx));
-    cachedOrientation.m[5] = AddSS(wx, yz);
-    cachedOrientation.m[6] = AddSS(wy, xz);
-    cachedOrientation.m[7] = SubSS(yz, wx);
-    cachedOrientation.m[8] = SubSS(1.0f, AddSS(yy, xx));
+    RebuildOrientation(cachedOrientation, OriRef());
     dirtyViewCone = 1;
     dirtyViewTransform = 1;
     dirtyGlobalTransform = 1;
@@ -1109,11 +1377,80 @@ Camera& Camera::operator=(const Camera& o)
 
 Camera::~Camera() = default;
 
+// 0x1001a460: draw the frustum as twelve lines. The eight corners are the intersections of the four side-plane
+// pairs with the near and far planes; the display's alpha blend, mode and lighting states are saved around the
+// draw (the mode bits are read back from the render state block, as the original does).
 void __cdecl Camera::RenderDebug(Display* display, DebugViewPort& port, Matrix4& m, unsigned long flags) const
 {
-    using Fn = void(__cdecl*)(const Camera*, Display*, DebugViewPort*, Matrix4*, unsigned long);
-    static Fn fn = OrigProc<Fn>("?RenderDebug@Camera@Jet@@UBAXPAVDisplay@2@AAVDebugViewPort@2@AAVMatrix4@2@K@Z");
-    if (fn) fn(this, display, &port, &m, flags);
+    (void)flags;
+    struct LineVertex {
+        float x, y, z;
+        unsigned long color;
+    };
+    const Color yellow = {1.0f, 1.0f, 0.0f, 0.5f};
+    const unsigned long color = Display::ConvertColor(yellow);
+    ViewPort* const source = port.GetViewPort();
+    Camera* const cam = *reinterpret_cast<Camera* const*>(reinterpret_cast<const char*>(source) + 0x20);
+    if (cam->dirtyViewCone) cam->UpdateViewCone();
+    const Plane* const fr = cam->frustum;
+    const Line l1 = fr[1].Intersect(fr[3]);
+    const Line l2 = fr[2].Intersect(fr[3]);
+    const Line l3 = fr[1].Intersect(fr[4]);
+    const Line l4 = fr[2].Intersect(fr[4]);
+    const Vector3 p1 = fr[0].Intersect(l1);
+    const Vector3 p2 = fr[0].Intersect(l2);
+    const Vector3 p3 = fr[0].Intersect(l3);
+    const Vector3 p4 = fr[0].Intersect(l4);
+    const Vector3 p5 = fr[5].Intersect(l1);
+    const Vector3 p6 = fr[5].Intersect(l2);
+    const Vector3 p7 = fr[5].Intersect(l3);
+    const Vector3 p8 = fr[5].Intersect(l4);
+    LineVertex v[24];
+    int i = 0;
+    auto put = [&](const Vector3& p) {
+        v[i].x = p.x;
+        v[i].y = p.y;
+        v[i].z = p.z;
+        v[i].color = color;
+        ++i;
+    };
+    put(p1);
+    put(p5);
+    put(p2);
+    put(p6);
+    put(p3);
+    put(p7);
+    put(p4);
+    put(p8);
+    put(p1);
+    put(p2);
+    put(p2);
+    put(p4);
+    put(p4);
+    put(p3);
+    put(p3);
+    put(p1);
+    put(p5);
+    put(p6);
+    put(p6);
+    put(p8);
+    put(p8);
+    put(p7);
+    put(p7);
+    put(p5);
+    const bool savedMode = VCall<bool>(display, 0xa8);
+    const unsigned char* const state = display->State();
+    const unsigned char modeBits = state[0xa1];
+    const bool savedLighting = (modeBits & 4) != 0;
+    const bool savedAlpha = (modeBits & 1) != 0;
+    display->SetAlphaBlendMode(true);
+    VCall<void>(display, 0xac, 0);
+    display->SetLightingMode(false);
+    VCall<void>(display, 0x54, &m);
+    display->DrawUser(3, 1, 0xc, v, 0x18);
+    display->SetAlphaBlendMode(savedAlpha);
+    VCall<void>(display, 0xac, savedMode);
+    display->SetLightingMode(savedLighting);
 }
 
 }  // namespace Jet

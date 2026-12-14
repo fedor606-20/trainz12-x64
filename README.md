@@ -26,7 +26,7 @@ https://discord.gg/DmqMJGtCZ
 ## 📊 Progress
 
 <!-- progress:start -->
-Measured by code size: a finished module counts whole, a partial one by the code behind the exports that are already ours (`tools/progress.py`, 2026-12-03).
+Measured by code size: a finished module counts whole, a partial one by the code behind the exports that are already ours (`tools/progress.py`, 2026-12-15).
 
 ```
 🌍 Whole game         █████░░░░░░░░░░░░░░░░░░░░░░░░░  18.2 %   6,312 KB left of 7,719

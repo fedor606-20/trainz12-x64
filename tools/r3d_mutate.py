@@ -64,6 +64,48 @@ CATALOG = [
         'cached-view-row',
         ['diff_r3d_u8'],
     ),
+    (
+        'Camera.cpp',
+        'const float t1 = SubSS(xL, 0.5f);',
+        'const float t1 = SubSS(xL, 0.75f);',
+        'clipping-edge-t',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'Camera.cpp',
+        'self->frustum[0].normal.x = nx;',
+        'self->frustum[0].normal.x = Neg(nx);',
+        'cone-near-normal',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'Camera.cpp',
+        'conj[3] = q[3];',
+        'conj[3] = Neg(q[3]);',
+        'global-view-conj',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'Camera.cpp',
+        'const float tangentScale = MulSS(len, 0.05f);',
+        'const float tangentScale = MulSS(len, 0.15f);',
+        'orbit-tangent',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'Camera.cpp',
+        'root->SetLastCulledFrame(*reinterpret_cast<const unsigned int*>(reinterpret_cast<const char*>(display) + 0x3c));',
+        'root->SetLastCulledFrame(*reinterpret_cast<const unsigned int*>(reinterpret_cast<const char*>(display) + 0x40));',
+        'cull-frame-offset',
+        ['diff_r3d_u8'],
+    ),
+    (
+        'Camera.cpp',
+        'display->DrawUser(3, 1, 0xc, v, 0x18);',
+        'display->DrawUser(3, 1, 0xb, v, 0x18);',
+        'renderdebug-draw',
+        ['diff_r3d_u8'],
+    ),
 ]
 
 
